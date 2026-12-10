@@ -77,8 +77,7 @@ function henkan_handle_upload( $metadata, $attachment_id, $context = 'create' ) 
 
     // Main file: only while it is still the JPEG/PNG. In a later pass (e.g. the 'update' pass of a
     // client-side upload) it may already be converted, but its sub-sizes still need converting.
-    $ext = strtolower( pathinfo( $file, PATHINFO_EXTENSION ) );
-    if ( in_array( $ext, [ 'jpg', 'jpeg', 'png' ], true ) ) {
+    if ( henkan_is_source_name( $file, $settings ) ) {
         $res = henkan_convert_file( $file, $attachment_id, 'original' );
     }
 
@@ -90,7 +89,7 @@ function henkan_handle_upload( $metadata, $attachment_id, $context = 'create' ) 
 
     if ( ! empty( $metadata['sizes'] ) && is_array( $metadata['sizes'] ) ) {
         foreach ( $metadata['sizes'] as $size_name => $data ) {
-            if ( empty( $data['file'] ) || ! preg_match( '/\.(jpe?g|png)$/i', $data['file'] ) ) continue;
+            if ( empty( $data['file'] ) || ! henkan_is_source_name( $data['file'], $settings ) ) continue;
             $thumb_file = $base_dir . '/' . $data['file'];
             if ( ! file_exists( $thumb_file ) ) continue;
             $r = henkan_convert_file( $thumb_file, $attachment_id, $size_name );
@@ -107,6 +106,7 @@ function henkan_handle_upload( $metadata, $attachment_id, $context = 'create' ) 
     // List the converted files for offload plugins (uploaded with the attachment right after this)
     $metadata = henkan_sources_meta( $metadata, (int) $attachment_id );
 
+    henkan_store_hash( (int) $attachment_id, $settings );
     do_action( 'henkan_attachment_converted', (int) $attachment_id, $res );
     if ( ! empty( $settings['auto_clear_cache'] ) ) henkan_trigger_cache_clear();
 
@@ -118,12 +118,14 @@ function henkan_handle_upload( $metadata, $attachment_id, $context = 'create' ) 
 function henkan_validate_source( $source ) {
     if ( function_exists( 'mime_content_type' ) ) {
         $real_mime = @mime_content_type( $source );
-        if ( ! in_array( $real_mime, [ 'image/jpeg', 'image/png' ], true ) ) {
+        if ( ! in_array( $real_mime, henkan_source_mimes(), true ) ) {
             return 'Security Reject: Invalid actual mime-type (' . sanitize_text_field( (string) $real_mime ) . ')';
         }
     } elseif ( function_exists( 'exif_imagetype' ) ) {
-        $type = @exif_imagetype( $source );
-        if ( $type !== IMAGETYPE_JPEG && $type !== IMAGETYPE_PNG ) {
+        $type    = @exif_imagetype( $source );
+        $allowed = [ IMAGETYPE_JPEG, IMAGETYPE_PNG ];
+        if ( in_array( 'image/gif', henkan_source_mimes(), true ) ) $allowed[] = IMAGETYPE_GIF;
+        if ( ! in_array( $type, $allowed, true ) ) {
             return 'Security Reject: Invalid exif_imagetype';
         }
     } else {
@@ -260,7 +262,7 @@ function henkan_binary_available( $bin, $version_arg = '--version' ) {
 
 // Version argument of each supported binary
 function henkan_binary_version_arg( $bin ) {
-    return in_array( $bin, [ 'cwebp', 'magick' ], true ) ? '-version' : '--version';
+    return in_array( $bin, [ 'cwebp', 'magick', 'gif2webp' ], true ) ? '-version' : '--version';
 }
 
 // True if the PHP Imagick extension can write the given format (webp/avif/jxl)
@@ -277,7 +279,9 @@ function henkan_imagick_supports( $fmt ) {
 }
 
 // Converter methods per target format: the user's choice first, then the fallbacks
-function henkan_engine_chain( $fmt, $settings ) {
+function henkan_engine_chain( $fmt, $settings, $src_ext = '' ) {
+    // GIF (also animated) only becomes WebP, with converters that keep the animation
+    if ( strtolower( (string) $src_ext ) === 'gif' ) return $fmt === 'webp' ? [ 'gif2webp', 'imagick_ext', 'imagick' ] : [];
     $allowed = [
         'webp' => [ 'cwebp', 'gd', 'imagick_ext' ],
         'avif' => [ 'avifenc', 'imagick', 'imagick_ext', 'gd' ],
@@ -300,6 +304,7 @@ function henkan_engine_available( $method, $fmt ) {
         case 'cwebp':
         case 'avifenc':
         case 'cjxl':
+        case 'gif2webp':
             return henkan_binary_available( $method, henkan_binary_version_arg( $method ) );
         case 'imagick':
             return henkan_binary_available( 'magick', '-version' );
@@ -325,8 +330,9 @@ function henkan_encode( $method, $fmt, $source, $dest, $quality, $src_ext, $sett
     $threads  = max( 1, min( 16, (int) ( $settings['encoder_threads'] ?? 1 ) ) );
     $webp_m    = max( 0, min( 6, (int) ( $settings['webp_method'] ?? 2 ) ) );
     $sharp_yuv = ! empty( $settings['webp_sharp_yuv'] );
+    $target    = ( $settings['quality_mode'] ?? 'fixed' ) === 'target';
 
-    if ( in_array( $method, [ 'cwebp', 'avifenc', 'cjxl', 'imagick' ], true ) ) {
+    if ( in_array( $method, [ 'cwebp', 'avifenc', 'cjxl', 'imagick', 'gif2webp' ], true ) ) {
         $bin = $method === 'imagick' ? 'magick' : $method;
         if ( ! henkan_can_run_binaries() ) return 'proc_open/exec disabled';
         if ( ! henkan_binary_available( $bin, henkan_binary_version_arg( $bin ) ) ) return $bin . ' missing';
@@ -336,6 +342,11 @@ function henkan_encode( $method, $fmt, $source, $dest, $quality, $src_ext, $sett
                 $args = [ 'cwebp' ];
                 if ( $lossless ) $args[] = '-lossless';
                 $args = array_merge( $args, [ '-q', (string) $quality, '-m', (string) $webp_m, '-metadata', $strip ? 'none' : 'all' ] );
+                if ( $target && ! $lossless ) {
+                    // Target mode: cwebp searches the quality that reaches the fidelity, within the limits
+                    list( $qmin, $qmax ) = henkan_target_qrange( $settings );
+                    $args = array_merge( $args, [ '-psnr', (string) henkan_target_psnr( $settings ), '-qrange', (string) $qmin, (string) $qmax, '-pass', '6' ] );
+                }
                 if ( $sharp_yuv && ! $lossless ) $args[] = '-sharp_yuv';
                 if ( $threads > 1 ) $args[] = '-mt';
                 $args = array_merge( $args, [ $source, '-o', $dest, '-quiet' ] );
@@ -346,12 +357,19 @@ function henkan_encode( $method, $fmt, $source, $dest, $quality, $src_ext, $sett
                 if ( $strip ) $args = array_merge( $args, [ '--ignore-exif', '--ignore-xmp' ] );
                 $args = array_merge( $args, [ $source, $dest ] );
                 break;
+            case 'gif2webp':
+                // -mixed: lossy or lossless per frame, whichever is smaller
+                $args = [ 'gif2webp', '-mixed', '-q', (string) $quality, '-m', (string) $webp_m, '-metadata', $strip ? 'none' : 'all' ];
+                if ( $threads > 1 ) $args[] = '-mt';
+                $args = array_merge( $args, [ $source, '-o', $dest, '-quiet' ] );
+                break;
             case 'cjxl':
                 $args = [ 'cjxl', $source, $dest, '-q', (string) ( $lossless ? 100 : $quality ) ];
                 if ( $threads > 1 ) $args[] = '--num_threads=' . $threads;
                 break;
             default: // ImageMagick command line
                 $args = [ 'magick', $source ];
+                if ( $src_ext === 'gif' ) $args[] = '-coalesce';
                 if ( $strip ) $args[] = '-strip';
                 $args = array_merge( $args, [ '-quality', (string) $quality ] );
                 if ( $fmt === 'avif' ) $args = array_merge( $args, [ '-define', 'heic:speed=' . $speed ] );
@@ -376,6 +394,20 @@ function henkan_encode( $method, $fmt, $source, $dest, $quality, $src_ext, $sett
         try {
             $im = new Imagick();
             $im->readImage( $source );
+            if ( $src_ext === 'gif' ) {
+                // Animated GIF: full frames, every frame encoded as WebP
+                $frames = $im->coalesceImages();
+                $im->clear();
+                foreach ( $frames as $frame ) {
+                    if ( $strip ) $frame->stripImage();
+                    $frame->setImageFormat( 'WEBP' );
+                    $frame->setImageCompressionQuality( (int) $quality );
+                }
+                $frames->setOption( 'webp:method', (string) $webp_m );
+                $ok = $frames->writeImages( $dest, true );
+                $frames->clear();
+                return $ok ? '' : 'Imagick write failed';
+            }
             if ( $strip ) $im->stripImage();
             $im->setImageFormat( strtoupper( $fmt ) );
             if ( $fmt === 'webp' && $lossless ) $im->setOption( 'webp:lossless', 'true' );
@@ -445,34 +477,76 @@ function henkan_create_image( $source, $dest, $quality, $src_ext, $settings = nu
     $quality    = max( 1, min( 100, intval( $quality ) ) );
     $settings   = is_array( $settings ) ? $settings : henkan_get_settings();
 
-    $chain = henkan_engine_chain( $target_ext, $settings );
+    $chain = henkan_engine_chain( $target_ext, $settings, $src_ext );
     if ( empty( $chain ) ) {
         $GLOBALS['henkan_last_error'] = 'Unknown target format';
         return false;
     }
 
+    $errors = henkan_encode_chain( $chain, $target_ext, $source, $dest, $quality, $src_ext, $settings );
+
+    // PNG "auto": also encode the other way (lossless vs. lossy) and keep the smaller file
+    if ( $errors === [] && $src_ext === 'png' && ! empty( $settings['png_auto'] ) && in_array( $target_ext, [ 'webp', 'jxl' ], true ) ) {
+        $alt_settings = $settings;
+        $alt_settings['png_lossless'] = empty( $settings['png_lossless'] ) ? 1 : 0;
+        $alt = dirname( $dest ) . '/' . pathinfo( $dest, PATHINFO_FILENAME ) . '.henkan-alt.' . $target_ext;
+        if ( file_exists( $alt ) ) wp_delete_file( $alt );
+        if ( henkan_encode_chain( $chain, $target_ext, $source, $alt, $quality, $src_ext, $alt_settings ) === [] ) {
+            clearstatcache();
+            if ( filesize( $alt ) < filesize( $dest ) ) {
+                wp_delete_file( $dest );
+                @rename( $alt, $dest ); // phpcs:ignore WordPress.WP.AlternativeFunctions.rename_rename -- same directory, own temp file
+            }
+        }
+        if ( file_exists( $alt ) ) wp_delete_file( $alt );
+    }
+
+    clearstatcache( true, $dest );
+    if ( $errors === [] && file_exists( $dest ) && filesize( $dest ) > 0 ) {
+        // Size check: a "next-gen" file that is not smaller than the original is useless
+        $compare = $compare_path !== '' ? $compare_path : $source;
+        if ( ! empty( $settings['skip_larger'] ) && file_exists( $compare ) && filesize( $dest ) >= filesize( $compare ) ) {
+            wp_delete_file( $dest );
+            $GLOBALS['henkan_last_skipped'] = true;
+            $GLOBALS['henkan_last_error']   = strtoupper( $target_ext ) . ' not smaller than original (original kept)';
+            return false;
+        }
+        return true;
+    }
+
+    $GLOBALS['henkan_last_error'] = implode( ' | ', array_unique( $errors ?: [ 'no output' ] ) );
+    return false;
+}
+
+/**
+ * Tries the converters of a chain until one writes $dest.
+ *
+ * @return string[] Empty on success, otherwise the error of every converter tried.
+ */
+function henkan_encode_chain( $chain, $fmt, $source, $dest, $quality, $src_ext, $settings ) {
     $errors = [];
     foreach ( $chain as $method ) {
-        $err = henkan_encode( $method, $target_ext, $source, $dest, $quality, $src_ext, $settings );
+        $err = henkan_encode( $method, $fmt, $source, $dest, $quality, $src_ext, $settings );
         clearstatcache( true, $dest );
-        if ( $err === '' && file_exists( $dest ) && filesize( $dest ) > 0 ) {
-            // Size check: a "next-gen" file that is not smaller than the original is useless
-            $compare = $compare_path !== '' ? $compare_path : $source;
-            if ( ! empty( $settings['skip_larger'] ) && file_exists( $compare ) && filesize( $dest ) >= filesize( $compare ) ) {
-                wp_delete_file( $dest );
-                $GLOBALS['henkan_last_skipped'] = true;
-                $GLOBALS['henkan_last_error']   = strtoupper( $target_ext ) . ' not smaller than original (original kept)';
-                return false;
-            }
-            return true;
-        }
+        if ( $err === '' && file_exists( $dest ) && filesize( $dest ) > 0 ) return [];
         $errors[] = $err !== '' ? $err : $method . ' produced no output';
         // Never leave a broken partial file behind (it would count as "converted" next time)
         if ( file_exists( $dest ) ) wp_delete_file( $dest );
     }
+    return $errors;
+}
 
-    $GLOBALS['henkan_last_error'] = implode( ' | ', array_unique( $errors ) );
-    return false;
+// Target mode: fidelity level -> PSNR in dB as measured by cwebp (44 ~ quality 90, 42 ~ 82, 40 ~ 75)
+function henkan_target_psnr( $settings ) {
+    $map = [ 'high' => 44, 'medium' => 42, 'economy' => 40 ];
+    return $map[ $settings['target_fidelity'] ?? 'medium' ] ?? 42;
+}
+
+// Target mode: quality limits [min, max], min <= max
+function henkan_target_qrange( $settings ) {
+    $min = max( 1, min( 100, (int) ( $settings['target_q_min'] ?? 70 ) ) );
+    $max = max( 1, min( 100, (int) ( $settings['target_q_max'] ?? 90 ) ) );
+    return $min <= $max ? [ $min, $max ] : [ $max, $min ];
 }
 
 /**
@@ -486,7 +560,8 @@ function henkan_create_image( $source, $dest, $quality, $src_ext, $settings = nu
  * @return string Path of the scaled temp file or of the original.
  */
 function henkan_maybe_resize_for_conversion( $source, $max_width, $src_ext ) {
-    if ( $max_width <= 0 ) return $source;
+    // GIFs are not resized (a GD copy would lose the animation)
+    if ( $max_width <= 0 || $src_ext === 'gif' ) return $source;
     // Validate before decoding; create_image() will report the rejection
     if ( henkan_validate_source( $source ) !== '' ) return $source;
 
@@ -581,12 +656,13 @@ function henkan_convert_file( $path, $id, $size_name, $update_db = true, $qualit
 
     try {
     $settings = henkan_get_settings();
-    $fmts = henkan_target_formats( $settings );
-    if ( empty( $fmts ) ) return $empty;
-
     $info = pathinfo( $path );
     $src_ext = strtolower( $info['extension'] ?? '' );
-    if ( ! in_array( $src_ext, [ 'jpg', 'jpeg', 'png' ], true ) ) return $empty;
+    if ( ! in_array( $src_ext, henkan_source_exts( $settings ), true ) ) return $empty;
+    $fmts = henkan_formats_for_source( $src_ext, $settings );
+    if ( empty( $fmts ) ) return $empty;
+    // A quality chosen for this run (media library "Re-convert with quality") always wins over the target mode
+    if ( (int) $quality_override > 0 ) $settings['quality_mode'] = 'fixed';
 
     if ( henkan_is_file_excluded( $path ) ) return array_merge( $empty, [ 'failed' => [ 'excluded' ] ] );
 
@@ -672,6 +748,7 @@ function henkan_convert_file( $path, $id, $size_name, $update_db = true, $qualit
 
     // Savings: original size minus the smallest new file (several formats are alternatives, not additive)
     if ( ! empty( $new_sizes ) && $orig_size > 0 ) henkan_add_savings( max( 0, $orig_size - min( $new_sizes ) ) );
+    if ( ! empty( $new_sizes ) ) henkan_add_monthly_stat( 'files', 1 );
 
     if ( $id > 0 && $update_db ) {
         if ( $any_success && $size_name === 'original' ) {
@@ -681,7 +758,7 @@ function henkan_convert_file( $path, $id, $size_name, $update_db = true, $qualit
                 $primary_fmt = henkan_get_primary_format( $generated );
                 $rel = get_post_meta( $id, '_wp_attached_file', true );
                 if ( $rel && $primary_fmt !== '' ) {
-                    $new = preg_replace( '/\.(jpg|jpeg|png)$/i', '.' . $primary_fmt, $rel );
+                    $new = preg_replace( '/\.(jpg|jpeg|png|gif)$/i', '.' . $primary_fmt, $rel );
                     update_post_meta( $id, '_wp_attached_file', $new );
                     $att_meta = wp_get_attachment_metadata( $id );
                     if ( is_array( $att_meta ) && ! empty( $att_meta['file'] ) ) {
@@ -771,6 +848,7 @@ function henkan_convert_attachment( $id, $args = [] ) {
         }
     }
     henkan_sync_sources( $id );
+    henkan_store_hash( $id );
 
     /**
      * Fires after an attachment (main file and sizes) was converted.
@@ -785,7 +863,7 @@ function henkan_convert_attachment( $id, $args = [] ) {
 // True if the attachment's main file is still the JPEG/PNG original
 function henkan_attachment_has_original( $id ) {
     $file = get_attached_file( $id );
-    return $file && file_exists( $file ) && preg_match( '/\.(jpe?g|png)$/i', $file );
+    return $file && file_exists( $file ) && preg_match( '/\.(jpe?g|png|gif)$/i', $file );
 }
 
 /**
@@ -810,7 +888,7 @@ function henkan_remove_converted_files( $id ) {
     }
     $stems = [];
     foreach ( $sources as $name ) {
-        if ( preg_match( '/\.(jpe?g|png)$/i', $name ) && file_exists( $dir . '/' . $name ) ) {
+        if ( preg_match( '/\.(jpe?g|png|gif)$/i', $name ) && file_exists( $dir . '/' . $name ) ) {
             $stems[ pathinfo( $name, PATHINFO_FILENAME ) ] = $dir . '/' . $name;
         }
     }
@@ -822,7 +900,7 @@ function henkan_remove_converted_files( $id ) {
                 if ( ! is_string( $name ) || $name === '' ) continue;
                 $stem = pathinfo( basename( $name ), PATHINFO_FILENAME );
                 if ( isset( $stems[ $stem ] ) ) continue;
-                foreach ( [ 'jpg', 'jpeg', 'png', 'JPG', 'JPEG', 'PNG' ] as $e ) {
+                foreach ( [ 'jpg', 'jpeg', 'png', 'gif', 'JPG', 'JPEG', 'PNG', 'GIF' ] as $e ) {
                     if ( file_exists( $dir . '/' . $stem . '.' . $e ) ) { $stems[ $stem ] = $dir . '/' . $stem . '.' . $e; break; }
                 }
             }
@@ -1063,7 +1141,7 @@ function henkan_repair_attachment_metadata( $id ) {
     // Sizes
     if ( ! empty( $meta['sizes'] ) && is_array( $meta['sizes'] ) ) {
         foreach ( $meta['sizes'] as $size => $data ) {
-            if ( empty( $data['file'] ) || ! preg_match( '/\.(jpe?g|png)$/i', $data['file'] ) ) continue;
+            if ( empty( $data['file'] ) || ! preg_match( '/\.(jpe?g|png|gif)$/i', $data['file'] ) ) continue;
             if ( file_exists( $dir . '/' . $data['file'] ) ) continue;
             $stem = pathinfo( $data['file'], PATHINFO_FILENAME );
             foreach ( [ 'webp', 'avif', 'jxl' ] as $fmt ) { // same priority as henkan_get_primary_format()
@@ -1105,4 +1183,32 @@ function henkan_repair_metadata_batch() {
         $state['done'] = time();
     }
     update_option( 'henkan_metadata_repair', $state, false );
+}
+
+// ============================================================
+// WordPress image sizes directly as WebP/AVIF ("Image sizes format")
+// ============================================================
+// WordPress (and since 7.2 the browser, for uploads processed client-side) then writes the
+// sub-sizes in this format itself, so Henkan only has to convert the main file. The quality
+// of those sizes comes from Henkan's quality setting.
+
+add_filter( 'image_editor_output_format', 'henkan_wp_sizes_output_format' );
+function henkan_wp_sizes_output_format( $formats ) {
+    $fmt = (string) ( henkan_get_settings()['wp_sizes_format'] ?? '' );
+    if ( ! in_array( $fmt, [ 'webp', 'avif' ], true ) ) return $formats;
+    $mime = henkan_target_mime( $fmt );
+    // Only if the server's image editor can write the format (otherwise WordPress keeps JPEG/PNG)
+    if ( function_exists( 'wp_image_editor_supports' ) && ! wp_image_editor_supports( [ 'mime_type' => $mime ] ) ) return $formats;
+    $formats = (array) $formats;
+    $formats['image/jpeg'] = $mime;
+    $formats['image/png']  = $mime;
+    return $formats;
+}
+
+add_filter( 'wp_editor_set_quality', 'henkan_wp_sizes_quality', 10, 2 );
+function henkan_wp_sizes_quality( $quality, $mime_type ) {
+    $s   = henkan_get_settings();
+    $fmt = (string) ( $s['wp_sizes_format'] ?? '' );
+    if ( $fmt !== '' && $mime_type === henkan_target_mime( $fmt ) ) return max( 1, min( 100, (int) $s['quality'] ) );
+    return $quality;
 }

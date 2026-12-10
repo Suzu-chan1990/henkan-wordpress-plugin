@@ -235,4 +235,43 @@ jQuery(document).ready(function($) {
             processNextBatch();
         });
     }
+    // Quality presets: only fill in the fields, saving stays the user's choice
+    const HENKAN_PRESETS = {
+        standard: { quality: 82, mode: 'fixed', method: 2, sharp: false },
+        anime:    { quality: 84, mode: 'fixed', method: 6, sharp: true },
+        photo:    { quality: 80, mode: 'fixed', method: 4, sharp: false }
+    };
+    $(document).on('click', '.henkan-preset', function(e) {
+        e.preventDefault();
+        const p = HENKAN_PRESETS[$(this).data('preset')];
+        if (!p) return;
+        $('#henkan-quality').val(p.quality);
+        $('#henkan-quality-mode').val(p.mode);
+        $('#henkan-webp-method').val(p.method);
+        $('input[name="henkan_settings[webp_sharp_yuv]"]').prop('checked', p.sharp);
+        $(this).closest('.hk-card').find('.hk-mini').first().text(henkan_ajax.i18n.preset_applied);
+    });
+
+    // Smart Options: duplicate report
+    $('#henkan_find_duplicates').on('click', function(e) {
+        e.preventDefault();
+        const out = $('#henkan_duplicates_result').text(henkan_ajax.i18n.searching);
+        $.post(henkan_ajax.ajax_url, { action: 'henkan_duplicates', nonce: henkan_ajax.nonce_convert }, function(res) {
+            out.empty();
+            if (!res.success) { out.text((res.data && res.data.msg) || henkan_ajax.i18n.server_error); return; }
+            if (!res.data.groups.length) { out.text(henkan_ajax.i18n.no_duplicates); return; }
+            res.data.groups.forEach(function(g) {
+                out.append($('<p>').text(henkan_ajax.i18n.dupe_group.replace('%s', g.count)));
+                const ul = $('<ul class="hk-dupe-list">');
+                g.items.forEach(function(it) {
+                    const li = $('<li>');
+                    const label = '#' + it.id + (it.title ? ' – ' + it.title : '');
+                    if (it.edit) li.append($('<a target="_blank" rel="noopener">').attr('href', it.edit).text(label));
+                    else li.text(label);
+                    ul.append(li);
+                });
+                out.append(ul);
+            });
+        }).fail(function() { out.text(henkan_ajax.i18n.server_error); });
+    });
 });

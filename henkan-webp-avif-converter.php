@@ -2,7 +2,7 @@
 /**
  * Plugin Name: Henkan - WebP & AVIF Converter
  * Description: Professional Image Optimization: Smart-Scan, WP-CLI, Lazy-Loading and Cache Clearing.
- * Version: 2.6.5
+ * Version: 2.7.0
  * Author: Saguya
  * Text Domain: henkan-webp-avif-converter
  * Domain Path: /languages
@@ -16,7 +16,7 @@ defined( 'ABSPATH' ) || exit;
 
 define( 'HENKAN_PATH', plugin_dir_path( __FILE__ ) );
 define( 'HENKAN_URL', plugin_dir_url( __FILE__ ) );
-define( 'HENKAN_VERSION', '2.6.5' );
+define( 'HENKAN_VERSION', '2.7.0' );
 
 // ABSOLUTELY NO FORMAT IS ACTIVE BY DEFAULT
 function henkan_default_settings() {
@@ -56,6 +56,15 @@ function henkan_default_settings() {
         'encoder_threads'          => 1,  // threads for cwebp/avifenc/cjxl
         'exec_timeout'             => 120, // seconds before a hanging converter is killed
         'picture_attachment_images' => 1, // also wrap featured images / wp_get_attachment_image()
+        // 2.7.0
+        'quality_mode'             => 'fixed', // 'fixed' = quality setting, 'target' = WebP target fidelity (cwebp)
+        'target_fidelity'          => 'medium', // high / medium / economy (see henkan_target_psnr())
+        'target_q_min'             => 70,  // lowest quality the target mode may use
+        'target_q_max'             => 90,  // highest quality the target mode may use
+        'png_auto'                 => 0,   // PNG: encode lossy and lossless, keep the smaller file
+        'convert_gif'              => 0,   // GIF (also animated) -> WebP
+        'wp_sizes_format'          => '',  // '' = off, 'webp' / 'avif': WordPress creates its image sizes in this format
+        'duplicate_detection'      => 0,   // store a file hash per image to find duplicates
     ];
 }
 
@@ -194,8 +203,7 @@ function henkan_background_worker() {
     }
     try {
         global $wpdb; $last=max(0,(int)($q['last_id']??0)); $limit=20;
-        // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- keyset paging over attachments, bounded batch
-        $ids=$wpdb->get_col($wpdb->prepare("SELECT ID FROM {$wpdb->posts} WHERE ID > %d AND post_type = 'attachment' AND post_mime_type IN ('image/jpeg','image/png') AND post_status='inherit' ORDER BY ID ASC LIMIT %d",$last,$limit));
+        $ids=henkan_query_source_ids($last,$limit,$settings);
         foreach($ids as $id){
             $id=(int)$id; $q['last_id']=$id; $file=get_attached_file($id);
             if(!$file || !file_exists($file) || henkan_is_file_excluded($file)){ $q['skipped']=(int)($q['skipped']??0)+1; continue; }
@@ -272,6 +280,11 @@ function henkan_enqueue_admin( $hook ) {
             'revert_done'     => __( 'Revert finished: %1$s reverted, %2$s skipped (originals deleted).', 'henkan-webp-avif-converter' ),
             'queue_running'   => __( 'Background queue running...', 'henkan-webp-avif-converter' ),
             'queue_done'      => __( 'Background queue finished.', 'henkan-webp-avif-converter' ),
+            'searching'       => __( 'Searching...', 'henkan-webp-avif-converter' ),
+            'no_duplicates'   => __( 'No duplicates found (or duplicate detection has no fingerprints yet).', 'henkan-webp-avif-converter' ),
+            /* translators: %s: Number of identical images */
+            'dupe_group'      => __( '%s identical images:', 'henkan-webp-avif-converter' ),
+            'preset_applied'  => __( 'Preset filled in – save to apply.', 'henkan-webp-avif-converter' ),
         ]
     ] );
 }
@@ -391,6 +404,48 @@ function henkan_get_data( $id ) {
     return $res ? henkan_decode_data( $res ) : false;
 }
 
+// --- SOURCE FORMATS (JPEG/PNG, plus GIF when "Convert GIF" is on) ---
+
+function henkan_source_exts( $settings = null ) {
+    $settings = is_array( $settings ) ? $settings : henkan_get_settings();
+    $exts = [ 'jpg', 'jpeg', 'png' ];
+    if ( ! empty( $settings['convert_gif'] ) ) $exts[] = 'gif';
+    return $exts;
+}
+
+function henkan_source_mimes( $settings = null ) {
+    $settings = is_array( $settings ) ? $settings : henkan_get_settings();
+    $mimes = [ 'image/jpeg', 'image/png' ];
+    if ( ! empty( $settings['convert_gif'] ) ) $mimes[] = 'image/gif';
+    return $mimes;
+}
+
+// True if a file name / path is a source image Henkan converts
+function henkan_is_source_name( $name, $settings = null ) {
+    return in_array( strtolower( pathinfo( (string) $name, PATHINFO_EXTENSION ) ), henkan_source_exts( $settings ), true );
+}
+
+// Formats created for a source: GIF only becomes (animated) WebP
+function henkan_formats_for_source( $src_ext, $settings ) {
+    $fmts = henkan_target_formats( $settings );
+    if ( strtolower( (string) $src_ext ) === 'gif' ) $fmts = array_values( array_intersect( $fmts, [ 'webp' ] ) );
+    return $fmts;
+}
+
+/**
+ * Attachment IDs after $after_id whose MIME type is a source format (keyset paging).
+ *
+ * @return int[]
+ */
+function henkan_query_source_ids( $after_id, $limit, $settings = null ) {
+    global $wpdb;
+    $mimes = henkan_source_mimes( $settings );
+    $in    = implode( ',', array_fill( 0, count( $mimes ), '%s' ) );
+    $args  = array_merge( [ (int) $after_id ], $mimes, [ (int) $limit ] );
+    // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQLPlaceholders.UnfinishedPrepare, WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- keyset paging over attachments; $in only holds %s placeholders
+    return array_map( 'intval', $wpdb->get_col( $wpdb->prepare( "SELECT ID FROM {$wpdb->posts} WHERE ID > %d AND post_type = 'attachment' AND post_mime_type IN ($in) AND post_status = 'inherit' ORDER BY ID ASC LIMIT %d", $args ) ) );
+}
+
 function henkan_attachment_needs_conversion( $id, $settings = null ) {
     $settings = is_array( $settings ) ? $settings : henkan_get_settings();
     // Already in cloud storage: new files would not be offloaded (convert first, then offload)
@@ -400,9 +455,7 @@ function henkan_attachment_needs_conversion( $id, $settings = null ) {
 
     $base = dirname( $file ) . '/' . pathinfo( $file, PATHINFO_FILENAME );
     $checks = [];
-    if ( ! empty( $settings['enable_webp'] ) ) $checks[] = $base . '.webp';
-    if ( ! empty( $settings['enable_avif'] ) ) $checks[] = $base . '.avif';
-    if ( ! empty( $settings['enable_jxl'] ) ) $checks[] = $base . '.jxl';
+    foreach ( henkan_formats_for_source( pathinfo( $file, PATHINFO_EXTENSION ), $settings ) as $fmt ) $checks[] = $base . '.' . $fmt;
     if ( empty( $checks ) ) return false;
 
     foreach ( $checks as $expected ) {
@@ -452,8 +505,66 @@ function henkan_clear_skipped( $id, $size_name = null, $fmt = null ) {
 function henkan_add_savings( $bytes ) {
     $bytes = (int) $bytes;
     if ( $bytes === 0 ) return;
+    // WP-CLI worker processes collect their numbers; the parent process stores them once
+    if ( ! empty( $GLOBALS['henkan_defer_stats'] ) ) {
+        $GLOBALS['henkan_stats_buffer']['bytes'] = (int) ( $GLOBALS['henkan_stats_buffer']['bytes'] ?? 0 ) + $bytes;
+        return;
+    }
     $total = (int) get_option( 'henkan_total_savings_bytes', 0 ) + $bytes;
     update_option( 'henkan_total_savings_bytes', max( 0, $total ), false );
+    henkan_add_monthly_stat( 'bytes', $bytes );
+}
+
+// --- MONTHLY STATISTICS (space saved and converted files per month, last 24 months) ---
+
+function henkan_add_monthly_stat( $key, $amount ) {
+    $amount = (int) $amount;
+    if ( $amount === 0 ) return;
+    if ( ! empty( $GLOBALS['henkan_defer_stats'] ) ) {
+        if ( $key !== 'bytes' ) $GLOBALS['henkan_stats_buffer'][ $key ] = (int) ( $GLOBALS['henkan_stats_buffer'][ $key ] ?? 0 ) + $amount;
+        return;
+    }
+    $stats = get_option( 'henkan_stats_monthly', [] );
+    if ( ! is_array( $stats ) ) $stats = [];
+    $month = gmdate( 'Y-m' );
+    if ( ! isset( $stats[ $month ] ) ) $stats[ $month ] = [ 'bytes' => 0, 'files' => 0 ];
+    $stats[ $month ][ $key ] = max( 0, (int) ( $stats[ $month ][ $key ] ?? 0 ) + $amount );
+    ksort( $stats );
+    if ( count( $stats ) > 24 ) $stats = array_slice( $stats, -24, null, true );
+    update_option( 'henkan_stats_monthly', $stats, false );
+}
+
+/** @return array<string,array{bytes:int,files:int}> Month (Y-m) => totals, oldest first. */
+function henkan_get_monthly_stats( $months = 12 ) {
+    $stats = get_option( 'henkan_stats_monthly', [] );
+    if ( ! is_array( $stats ) ) return [];
+    ksort( $stats );
+    return array_slice( $stats, -max( 1, (int) $months ), null, true );
+}
+
+// --- DUPLICATE DETECTION (opt-in): file hash of the main file per attachment ---
+
+function henkan_store_hash( $id, $settings = null ) {
+    $settings = is_array( $settings ) ? $settings : henkan_get_settings();
+    if ( empty( $settings['duplicate_detection'] ) || (int) $id <= 0 ) return;
+    $file = get_attached_file( (int) $id );
+    if ( $file && file_exists( $file ) ) update_post_meta( (int) $id, '_henkan_hash', sha1_file( $file ) );
+}
+
+/**
+ * Groups of attachments with an identical main file (needs "Duplicate detection").
+ *
+ * @return array<int,array{hash:string,count:int,ids:int[]}>
+ */
+function henkan_find_duplicates( $limit = 50 ) {
+    global $wpdb;
+    // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- on-demand report, grouped in SQL
+    $rows = $wpdb->get_results( $wpdb->prepare( "SELECT meta_value AS h, COUNT(*) AS c, GROUP_CONCAT(post_id ORDER BY post_id) AS ids FROM {$wpdb->postmeta} WHERE meta_key = %s GROUP BY meta_value HAVING c > 1 ORDER BY c DESC LIMIT %d", '_henkan_hash', (int) $limit ) );
+    $out = [];
+    foreach ( (array) $rows as $r ) {
+        $out[] = [ 'hash' => (string) $r->h, 'count' => (int) $r->c, 'ids' => array_map( 'intval', explode( ',', (string) $r->ids ) ) ];
+    }
+    return $out;
 }
 
 function henkan_update_data( $id, $data ) {

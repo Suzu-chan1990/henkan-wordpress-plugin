@@ -164,3 +164,16 @@
     .henkan-wrap .hk-form-grid { grid-template-columns: 1fr; }
     .henkan-wrap .hk-form-grid .hk-label { margin-top: 6px; }
 }
+
+/* 2.7.0: presets, inline fields, monthly bars, duplicates */
+.henkan-wrap .hk-presets { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 10px; }
+.henkan-wrap .hk-presets .hk-label { margin: 0; }
+.henkan-wrap .hk-inline { display: inline-flex; gap: 8px; align-items: center; }
+.henkan-wrap .hk-month-bars { display: grid; gap: 4px; margin: 6px 0 12px; }
+.henkan-wrap .hk-month-row { display: grid; grid-template-columns: 64px 1fr auto; gap: 8px; align-items: center; font-size: 12px; }
+.henkan-wrap .hk-month-label { color: var(--hk-muted); font-variant-numeric: tabular-nums; }
+.henkan-wrap .hk-month-track { background: var(--hk-bg); border: 1px solid var(--hk-border); border-radius: 4px; height: 10px; overflow: hidden; }
+.henkan-wrap .hk-month-bar { display: block; height: 100%; background: var(--hk-accent); }
+.henkan-wrap .hk-month-value { color: var(--hk-muted); white-space: nowrap; font-variant-numeric: tabular-nums; }
+.henkan-wrap .hk-dupe-list { margin: 8px 0 0; padding-left: 18px; }
+.henkan-wrap .hk-dupe-list li { margin: 2px 0; }

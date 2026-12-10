@@ -62,7 +62,7 @@ function henkan_media_column_html( $id ) {
         $label = ! empty( $fmts ) ? __( 'Converted (original deleted)', 'henkan-webp-avif-converter' ) : __( 'Native', 'henkan-webp-avif-converter' );
         return $ok . '<span style="color:#46b450; font-weight:bold;">' . esc_html( $label ) . '</span>';
     }
-    if ( ! in_array( $mime, [ 'image/jpeg', 'image/png' ], true ) ) {
+    if ( ! in_array( $mime, henkan_source_mimes(), true ) ) {
         return '<span style="color:#ccc;">—</span>';
     }
 
@@ -88,7 +88,7 @@ function henkan_media_column_html( $id ) {
 add_filter( 'media_row_actions', 'henkan_media_row_actions', 10, 2 );
 function henkan_media_row_actions( $actions, $post ) {
     if ( ! current_user_can( 'manage_options' ) ) return $actions;
-    if ( ! in_array( get_post_mime_type( $post ), [ 'image/jpeg', 'image/png' ], true ) ) return $actions;
+    if ( ! in_array( get_post_mime_type( $post ), henkan_source_mimes(), true ) ) return $actions;
     $id = (int) $post->ID;
     $actions['henkan_reconvert'] = '<a href="#" class="henkan-row-action" data-henkan="force" data-id="' . esc_attr( $id ) . '">' . esc_html__( 'Henkan: Re-convert', 'henkan-webp-avif-converter' ) . '</a>';
     $actions['henkan_quality']   = '<a href="#" class="henkan-row-action" data-henkan="quality" data-id="' . esc_attr( $id ) . '">' . esc_html__( 'Re-convert with quality…', 'henkan-webp-avif-converter' ) . '</a>';
@@ -115,7 +115,7 @@ function henkan_handle_media_bulk_actions( $redirect, $action, $ids ) {
     $done = 0;
     $fail = 0;
     foreach ( array_map( 'intval', (array) $ids ) as $id ) {
-        if ( ! in_array( get_post_mime_type( $id ), [ 'image/jpeg', 'image/png' ], true ) ) { $fail++; continue; }
+        if ( ! in_array( get_post_mime_type( $id ), henkan_source_mimes(), true ) ) { $fail++; continue; }
         if ( $action === 'henkan_revert' ) {
             $r = henkan_revert_attachment( $id );
             $r['ok'] ? $done++ : $fail++;
@@ -182,6 +182,8 @@ function henkan_sanitize_settings( $input ) {
         'smart_quality_enabled', 'integrity_check_enabled', 'max_width_enabled',
         // Encoder / delivery (2.6.0)
         'skip_larger', 'png_lossless', 'keep_metadata', 'picture_attachment_images', 'webp_sharp_yuv',
+        // 2.7.0
+        'png_auto', 'convert_gif', 'duplicate_detection',
     ];
     foreach ( $bool_keys as $key ) {
         $clean[ $key ] = ! empty( $input[ $key ] ) ? 1 : 0;
@@ -205,10 +207,20 @@ function henkan_sanitize_settings( $input ) {
     $clean['encoder_threads'] = isset( $input['encoder_threads'] ) ? max( 1, min( 16, absint( $input['encoder_threads'] ) ) ) : $defaults['encoder_threads'];
     $clean['exec_timeout']    = isset( $input['exec_timeout'] ) ? max( 10, min( 600, absint( $input['exec_timeout'] ) ) ) : $defaults['exec_timeout'];
 
+    // Quality mode (2.7.0): fixed quality or WebP target fidelity
+    $clean['quality_mode']    = ( isset( $input['quality_mode'] ) && in_array( $input['quality_mode'], [ 'fixed', 'target' ], true ) ) ? $input['quality_mode'] : 'fixed';
+    $clean['target_fidelity'] = ( isset( $input['target_fidelity'] ) && in_array( $input['target_fidelity'], [ 'high', 'medium', 'economy' ], true ) ) ? $input['target_fidelity'] : 'medium';
+    $clean['target_q_min']    = isset( $input['target_q_min'] ) ? max( 1, min( 100, absint( $input['target_q_min'] ) ) ) : $defaults['target_q_min'];
+    $clean['target_q_max']    = isset( $input['target_q_max'] ) ? max( 1, min( 100, absint( $input['target_q_max'] ) ) ) : $defaults['target_q_max'];
+    if ( $clean['target_q_min'] > $clean['target_q_max'] ) {
+        list( $clean['target_q_min'], $clean['target_q_max'] ) = [ $clean['target_q_max'], $clean['target_q_min'] ];
+    }
+    $clean['wp_sizes_format'] = ( isset( $input['wp_sizes_format'] ) && in_array( $input['wp_sizes_format'], [ '', 'webp', 'avif' ], true ) ) ? $input['wp_sizes_format'] : '';
+
     // Preserve Smart Options when saving a tab that does not render them
     $old = henkan_get_settings();
     if ( empty( $input['_smart_tab'] ) ) {
-        foreach ( [ 'smart_quality_enabled', 'smart_quality_thumb', 'integrity_check_enabled', 'max_width_enabled', 'max_width_px' ] as $k ) {
+        foreach ( [ 'smart_quality_enabled', 'smart_quality_thumb', 'integrity_check_enabled', 'max_width_enabled', 'max_width_px', 'duplicate_detection' ] as $k ) {
             $clean[ $k ] = $old[ $k ];
         }
     }
@@ -392,7 +404,34 @@ function henkan_admin_page() {
 
                                 <label class="hk-label" for="henkan-quality"><?php esc_html_e( 'Quality (1-100)', 'henkan-webp-avif-converter' ); ?></label>
                                 <input id="henkan-quality" type="number" name="henkan_settings[quality]" value="<?php echo esc_attr( $s['quality'] ); ?>" min="1" max="100" class="hk-input hk-input-small">
+
+                                <label class="hk-label" for="henkan-quality-mode"><?php esc_html_e( 'Quality mode', 'henkan-webp-avif-converter' ); ?></label>
+                                <select id="henkan-quality-mode" class="hk-input" name="henkan_settings[quality_mode]">
+                                    <option value="fixed" <?php selected( 'fixed', $s['quality_mode'] ); ?>><?php esc_html_e( 'Fixed quality (value above)', 'henkan-webp-avif-converter' ); ?></option>
+                                    <option value="target" <?php selected( 'target', $s['quality_mode'] ); ?>><?php esc_html_e( 'Target fidelity per image (WebP, cwebp)', 'henkan-webp-avif-converter' ); ?></option>
+                                </select>
+
+                                <label class="hk-label" for="henkan-target-fidelity"><?php esc_html_e( 'Target fidelity', 'henkan-webp-avif-converter' ); ?></label>
+                                <select id="henkan-target-fidelity" class="hk-input" name="henkan_settings[target_fidelity]">
+                                    <option value="high" <?php selected( 'high', $s['target_fidelity'] ); ?>><?php esc_html_e( 'High (about quality 90)', 'henkan-webp-avif-converter' ); ?></option>
+                                    <option value="medium" <?php selected( 'medium', $s['target_fidelity'] ); ?>><?php esc_html_e( 'Medium (about quality 82)', 'henkan-webp-avif-converter' ); ?></option>
+                                    <option value="economy" <?php selected( 'economy', $s['target_fidelity'] ); ?>><?php esc_html_e( 'Economy (about quality 75)', 'henkan-webp-avif-converter' ); ?></option>
+                                </select>
+
+                                <label class="hk-label" for="henkan-target-qmin"><?php esc_html_e( 'Quality limits in target mode (min / max)', 'henkan-webp-avif-converter' ); ?></label>
+                                <span class="hk-inline">
+                                    <input id="henkan-target-qmin" type="number" name="henkan_settings[target_q_min]" value="<?php echo esc_attr( $s['target_q_min'] ); ?>" min="1" max="100" class="hk-input hk-input-small" aria-label="<?php esc_attr_e( 'Minimum quality', 'henkan-webp-avif-converter' ); ?>">
+                                    <input id="henkan-target-qmax" type="number" name="henkan_settings[target_q_max]" value="<?php echo esc_attr( $s['target_q_max'] ); ?>" min="1" max="100" class="hk-input hk-input-small" aria-label="<?php esc_attr_e( 'Maximum quality', 'henkan-webp-avif-converter' ); ?>">
+                                </span>
                             </div>
+                            <p class="hk-desc"><?php esc_html_e( 'Fixed quality encodes every image with the same quality. Target fidelity lets cwebp search, per image, the lowest quality within the limits that still reaches the chosen fidelity: simple images get smaller, detailed ones keep their quality. It takes several passes per image (slower) and applies to WebP made with cwebp; AVIF, JPEG XL and the other converters use the fixed quality.', 'henkan-webp-avif-converter' ); ?></p>
+                            <div class="hk-presets">
+                                <span class="hk-label"><?php esc_html_e( 'Presets:', 'henkan-webp-avif-converter' ); ?></span>
+                                <button type="button" class="button henkan-preset" data-preset="standard"><?php esc_html_e( 'Standard (quality 82, fast)', 'henkan-webp-avif-converter' ); ?></button>
+                                <button type="button" class="button henkan-preset" data-preset="anime"><?php esc_html_e( 'Anime / graphics (sharp lines)', 'henkan-webp-avif-converter' ); ?></button>
+                                <button type="button" class="button henkan-preset" data-preset="photo"><?php esc_html_e( 'Photo', 'henkan-webp-avif-converter' ); ?></button>
+                            </div>
+                            <p class="hk-mini"><?php esc_html_e( 'A preset only fills in quality, quality mode, WebP effort and sharp_yuv. Nothing changes until you save.', 'henkan-webp-avif-converter' ); ?></p>
                         </div>
                         <div class="hk-card">
                             <h3><?php esc_html_e( 'Encoder', 'henkan-webp-avif-converter' ); ?></h3>
@@ -400,6 +439,8 @@ function henkan_admin_page() {
                             <label class="hk-toggle"><input type="checkbox" name="henkan_settings[png_lossless]" value="1" <?php checked( 1, $s['png_lossless'] ); ?>><span class="hk-slider"></span><span><?php esc_html_e( 'Lossless WebP / JPEG XL for PNG (graphics, screenshots)', 'henkan-webp-avif-converter' ); ?></span></label>
                             <label class="hk-toggle"><input type="checkbox" name="henkan_settings[keep_metadata]" value="1" <?php checked( 1, $s['keep_metadata'] ); ?>><span class="hk-slider"></span><span><?php esc_html_e( 'Keep metadata (EXIF / XMP)', 'henkan-webp-avif-converter' ); ?></span></label>
                             <label class="hk-toggle"><input type="checkbox" name="henkan_settings[webp_sharp_yuv]" value="1" <?php checked( 1, $s['webp_sharp_yuv'] ); ?>><span class="hk-slider"></span><span><?php esc_html_e( 'WebP: sharp colored edges (sharp_yuv) – better lines and text, slower', 'henkan-webp-avif-converter' ); ?></span></label>
+                            <label class="hk-toggle"><input type="checkbox" name="henkan_settings[png_auto]" value="1" <?php checked( 1, $s['png_auto'] ); ?>><span class="hk-slider"></span><span><?php esc_html_e( 'PNG: try lossy and lossless, keep the smaller file', 'henkan-webp-avif-converter' ); ?></span></label>
+                            <label class="hk-toggle"><input type="checkbox" name="henkan_settings[convert_gif]" value="1" <?php checked( 1, $s['convert_gif'] ); ?>><span class="hk-slider"></span><span><?php esc_html_e( 'Convert GIF to WebP (animations are kept)', 'henkan-webp-avif-converter' ); ?></span></label>
                             <div class="hk-form-grid">
                                 <label class="hk-label" for="henkan-webp-method"><?php esc_html_e( 'WebP effort (0 = fastest, 6 = best quality per file size)', 'henkan-webp-avif-converter' ); ?></label>
                                 <input id="henkan-webp-method" type="number" name="henkan_settings[webp_method]" value="<?php echo esc_attr( $s['webp_method'] ); ?>" min="0" max="6" class="hk-input hk-input-small">
@@ -412,7 +453,15 @@ function henkan_admin_page() {
 
                                 <label class="hk-label" for="henkan-timeout"><?php esc_html_e( 'Converter timeout (seconds)', 'henkan-webp-avif-converter' ); ?></label>
                                 <input id="henkan-timeout" type="number" name="henkan_settings[exec_timeout]" value="<?php echo esc_attr( $s['exec_timeout'] ); ?>" min="10" max="600" class="hk-input hk-input-small">
+
+                                <label class="hk-label" for="henkan-wp-sizes"><?php esc_html_e( 'WordPress image sizes directly as', 'henkan-webp-avif-converter' ); ?></label>
+                                <select id="henkan-wp-sizes" class="hk-input" name="henkan_settings[wp_sizes_format]">
+                                    <option value="" <?php selected( '', $s['wp_sizes_format'] ); ?>><?php esc_html_e( 'Off (JPEG/PNG, Henkan converts them)', 'henkan-webp-avif-converter' ); ?></option>
+                                    <option value="webp" <?php selected( 'webp', $s['wp_sizes_format'] ); ?>>WebP</option>
+                                    <option value="avif" <?php selected( 'avif', $s['wp_sizes_format'] ); ?>>AVIF</option>
+                                </select>
                             </div>
+                            <p class="hk-desc"><?php esc_html_e( 'GIF: only WebP is created (gif2webp, Imagick or ImageMagick); GIFs are not resized. "Image sizes directly as": WordPress writes its smaller image sizes in this format itself (since WordPress 7.2 also in the browser for uploads in Chrome/Edge), so Henkan only converts the main file. The sizes then exist only in this format, without a JPEG/PNG copy.', 'henkan-webp-avif-converter' ); ?></p>
                             <p class="hk-desc"><?php esc_html_e( 'Command line converters are started without a shell (proc_open). A converter that hangs is stopped after the timeout and the next converter is tried. Lossless PNG files are often larger than the original; with the size check on, the original is kept in that case. WebP effort and sharp_yuv apply to cwebp and the Imagick extension, not to GD.', 'henkan-webp-avif-converter' ); ?></p>
                         </div>
                         <div class="hk-actions"><?php submit_button( __( 'Save', 'henkan-webp-avif-converter' ), 'primary', 'submit', false ); ?></div>
@@ -498,6 +547,8 @@ function henkan_admin_page() {
                             'skip_larger', 'png_lossless', 'keep_metadata', 'avif_speed',
                             'encoder_threads', 'exec_timeout', 'picture_attachment_images',
                             'webp_method', 'webp_sharp_yuv',
+                            'quality_mode', 'target_fidelity', 'target_q_min', 'target_q_max',
+                            'png_auto', 'convert_gif', 'wp_sizes_format',
                         ];
                         echo '<input type="hidden" name="henkan_settings[_smart_tab]" value="1">';
                         foreach ( $hidden_keys as $hk ) {
@@ -592,8 +643,39 @@ function henkan_admin_page() {
                                 <div><strong class="hk-c-blue-text"><?php echo esc_html( number_format_i18n( $total_converted ) ); ?></strong><small><?php esc_html_e( 'Images converted', 'henkan-webp-avif-converter' ); ?></small></div>
                                 <div><strong class="hk-c-green-text"><?php echo esc_html( $savings_mb > 0 ? $savings_mb . ' MB' : '—' ); ?></strong><small><?php esc_html_e( 'Space saved', 'henkan-webp-avif-converter' ); ?></small></div>
                             </div>
+                            <?php
+                            $henkan_months = henkan_get_monthly_stats( 12 );
+                            if ( ! empty( $henkan_months ) ) :
+                                $henkan_max = max( 1, max( array_map( function ( $m ) { return (int) ( $m['bytes'] ?? 0 ); }, $henkan_months ) ) );
+                                ?>
+                                <p class="hk-label"><?php esc_html_e( 'Space saved per month', 'henkan-webp-avif-converter' ); ?></p>
+                                <div class="hk-month-bars">
+                                    <?php foreach ( $henkan_months as $henkan_month => $henkan_m ) :
+                                        $henkan_b = (int) ( $henkan_m['bytes'] ?? 0 ); ?>
+                                        <div class="hk-month-row">
+                                            <span class="hk-month-label"><?php echo esc_html( $henkan_month ); ?></span>
+                                            <span class="hk-month-track"><span class="hk-month-bar" style="width:<?php echo esc_attr( max( 1, round( $henkan_b / $henkan_max * 100 ) ) ); ?>%"></span></span>
+                                            <span class="hk-month-value"><?php echo esc_html( size_format( $henkan_b ) ?: '0 B' ); ?> · <?php
+                                                /* translators: %s: Number of converted images */
+                                                echo esc_html( sprintf( _n( '%s image', '%s images', (int) ( $henkan_m['files'] ?? 0 ), 'henkan-webp-avif-converter' ), number_format_i18n( (int) ( $henkan_m['files'] ?? 0 ) ) ) ); ?></span>
+                                        </div>
+                                    <?php endforeach; ?>
+                                </div>
+                            <?php endif; ?>
                             <pre class="hk-console hk-cmd"><span class="hk-comment"># <?php esc_html_e( 'Via WP-CLI:', 'henkan-webp-avif-converter' ); ?></span>
-wp henkan stats</pre>
+wp henkan stats --months=12</pre>
+                        </div>
+
+                        <?php // Section 5: duplicate detection ?>
+                        <div class="hk-card hk-accent-amber">
+                            <h3><?php esc_html_e( 'Duplicate Detection', 'henkan-webp-avif-converter' ); ?> <span class="hk-pill hk-pill-blue"><?php esc_html_e( 'Optional', 'henkan-webp-avif-converter' ); ?></span></h3>
+                            <p class="hk-desc"><?php esc_html_e( 'Stores a fingerprint (SHA-1) of every converted image, so identical images in the media library can be found. Henkan only reports duplicates, it never deletes or merges anything. Images converted before this option was on are added with "wp henkan duplicates --scan".', 'henkan-webp-avif-converter' ); ?></p>
+                            <label class="hk-toggle"><input type="checkbox" name="henkan_settings[duplicate_detection]" value="1" <?php checked( 1, $s['duplicate_detection'] ); ?>><span class="hk-slider"></span><span><?php esc_html_e( 'Enable duplicate detection', 'henkan-webp-avif-converter' ); ?></span></label>
+                            <p><button type="button" id="henkan_find_duplicates" class="button button-secondary"><?php esc_html_e( 'Search duplicates', 'henkan-webp-avif-converter' ); ?></button></p>
+                            <div id="henkan_duplicates_result" class="hk-mini" aria-live="polite"></div>
+                            <pre class="hk-console hk-cmd"><span class="hk-comment"># <?php esc_html_e( 'Via WP-CLI:', 'henkan-webp-avif-converter' ); ?></span>
+wp henkan duplicates --scan
+wp henkan duplicates</pre>
                         </div>
 
                         <div class="hk-actions"><?php submit_button( __( 'Save Smart Options', 'henkan-webp-avif-converter' ), 'primary', 'submit', false ); ?></div>
@@ -662,6 +744,9 @@ wp henkan convert
 <span class="hk-comment"># <?php esc_html_e( 'Force all:', 'henkan-webp-avif-converter' ); ?></span>
 wp henkan convert --force
 
+<span class="hk-comment"># <?php esc_html_e( 'Large imports: several processes in parallel', 'henkan-webp-avif-converter' ); ?></span>
+wp henkan convert --limit=-1 --workers=4
+
 <span class="hk-comment"># <?php esc_html_e( 'Only some images / one format / preview:', 'henkan-webp-avif-converter' ); ?></span>
 wp henkan convert --ids=12,34 --format=avif
 wp henkan convert --dry-run
@@ -672,7 +757,12 @@ wp henkan revert --all --yes
 
 <span class="hk-comment"># <?php esc_html_e( 'Statistics:', 'henkan-webp-avif-converter' ); ?></span>
 wp henkan stats
+wp henkan stats --months=12
 wp henkan stats --recalculate
+
+<span class="hk-comment"># <?php esc_html_e( 'Duplicates (needs "Duplicate Detection"):', 'henkan-webp-avif-converter' ); ?></span>
+wp henkan duplicates --scan
+wp henkan duplicates
 
 <span class="hk-comment"># <?php esc_html_e( 'Repair thumbnails (older bulk conversions with "Keep original" off):', 'henkan-webp-avif-converter' ); ?></span>
 wp henkan repair</pre>

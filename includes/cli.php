@@ -48,10 +48,17 @@ class Henkan_CLI {
      * [--dry-run]
      * : Only list the images that would be converted.
      *
+     * [--workers=<number>]
+     * : Convert in this many parallel processes (1-8, default 1). For large imports.
+     *
+     * [--worker]
+     * : Internal: used by --workers for the child processes.
+     *
      * ## EXAMPLES
      *     wp henkan convert
      *     wp henkan convert --limit=-1 --force
      *     wp henkan convert --ids=12,34 --format=avif
+     *     wp henkan convert --limit=-1 --workers=4
      */
     public function convert($args, $assoc_args) {
         $force    = (bool) \WP_CLI\Utils\get_flag_value($assoc_args, 'force', false);
@@ -60,6 +67,13 @@ class Henkan_CLI {
         $dry_run  = (bool) \WP_CLI\Utils\get_flag_value($assoc_args, 'dry-run', false);
         $quality  = (int) \WP_CLI\Utils\get_flag_value($assoc_args, 'quality', 0);
         $format   = strtolower((string) \WP_CLI\Utils\get_flag_value($assoc_args, 'format', ''));
+        $workers  = max(1, min(8, (int) \WP_CLI\Utils\get_flag_value($assoc_args, 'workers', 1)));
+        $is_child = (bool) \WP_CLI\Utils\get_flag_value($assoc_args, 'worker', false);
+        if ($is_child) {
+            $workers = 1;
+            $GLOBALS['henkan_defer_stats']  = true;
+            $GLOBALS['henkan_stats_buffer'] = [];
+        }
 
         if ($quality < 0 || $quality > 100) WP_CLI::error( __( '--quality must be 1-100.', 'henkan-webp-avif-converter' ) );
         if ($format !== '') {
@@ -90,16 +104,28 @@ class Henkan_CLI {
             return;
         }
 
-        $progress = \WP_CLI\Utils\make_progress_bar( __( 'Processing images...', 'henkan-webp-avif-converter' ), $total );
+        if ($workers > 1 && $total > 1) {
+            $this->run_workers($items, $workers, $assoc_args, $settings);
+            return;
+        }
+
+        $progress = $is_child ? null : \WP_CLI\Utils\make_progress_bar( __( 'Processing images...', 'henkan-webp-avif-converter' ), $total );
         $ok = 0; $skipped = 0; $failed = 0;
         foreach ($items as $id) {
             $res = henkan_convert_attachment($id, ['force' => $force, 'quality' => $quality]);
             if (!empty($res['success'])) $ok++;
             elseif (!empty($res['skipped']) && empty($res['failed'])) $skipped++;
             else { $failed++; WP_CLI::debug('ID ' . $id . ': ' . implode(', ', $res['failed']), 'henkan'); }
-            $progress->tick();
+            if ($progress) $progress->tick();
         }
-        $progress->finish();
+        if ($progress) $progress->finish();
+
+        if ($is_child) {
+            // Machine-readable result for the parent process (no cache purge here, the parent does it once)
+            $buf = $GLOBALS['henkan_stats_buffer'] ?? [];
+            WP_CLI::line('HENKAN_WORKER ' . wp_json_encode(['ok' => $ok, 'skipped' => $skipped, 'failed' => $failed, 'bytes' => (int) ($buf['bytes'] ?? 0), 'files' => (int) ($buf['files'] ?? 0)]));
+            return;
+        }
 
         if(!empty($settings['auto_clear_cache'])) {
             henkan_trigger_cache_clear();
@@ -174,6 +200,9 @@ class Henkan_CLI {
      * [--recalculate]
      * : Measure the saved space from the files on disk and store the result.
      *
+     * [--months=<number>]
+     * : Also show space saved and converted images per month (last N months, max. 24).
+     *
      * ## EXAMPLES
      *     wp henkan stats
      */
@@ -198,6 +227,141 @@ class Henkan_CLI {
             ['key' => __( 'Space saved', 'henkan-webp-avif-converter' ), 'value' => size_format((int) get_option('henkan_total_savings_bytes', 0)) ?: '0 B'],
         ];
         \WP_CLI\Utils\format_items('table', $rows, ['key', 'value']);
+
+        $months = (int) \WP_CLI\Utils\get_flag_value($assoc_args, 'months', 0);
+        if ($months > 0) {
+            $mrows = [];
+            foreach (henkan_get_monthly_stats(min(24, $months)) as $month => $m) {
+                $mrows[] = ['month' => $month, 'saved' => size_format((int) ($m['bytes'] ?? 0)) ?: '0 B', 'images' => (int) ($m['files'] ?? 0)];
+            }
+            $mrows ? \WP_CLI\Utils\format_items('table', $mrows, ['month', 'saved', 'images']) : WP_CLI::line( __( 'No monthly statistics yet (collected since Henkan 2.7.0).', 'henkan-webp-avif-converter' ) );
+        }
+    }
+
+    /**
+     * Lists identical images in the media library (report only, nothing is changed).
+     *
+     * Needs "Duplicate Detection" in the Smart Options.
+     *
+     * ## OPTIONS
+     *
+     * [--scan]
+     * : First compute missing fingerprints for all images of the media library.
+     *
+     * [--limit=<number>]
+     * : Max. number of groups (default 50).
+     *
+     * [--format=<format>]
+     * : table, csv or json (default table).
+     *
+     * ## EXAMPLES
+     *     wp henkan duplicates --scan
+     *     wp henkan duplicates --format=csv
+     */
+    public function duplicates($args, $assoc_args) {
+        $settings = henkan_get_settings();
+        if (empty($settings['duplicate_detection'])) {
+            WP_CLI::error( __( 'Turn on "Duplicate Detection" in the Henkan Smart Options first.', 'henkan-webp-avif-converter' ) );
+        }
+        if (\WP_CLI\Utils\get_flag_value($assoc_args, 'scan', false)) {
+            global $wpdb;
+            $last = 0; $done = 0;
+            WP_CLI::line( __( 'Computing missing fingerprints...', 'henkan-webp-avif-converter' ) );
+            do {
+                // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- keyset paging over image attachments without fingerprint (CLI)
+                $ids = $wpdb->get_col($wpdb->prepare("SELECT p.ID FROM {$wpdb->posts} p LEFT JOIN {$wpdb->postmeta} m ON m.post_id = p.ID AND m.meta_key = %s WHERE p.ID > %d AND p.post_type = 'attachment' AND p.post_mime_type LIKE %s AND m.meta_id IS NULL ORDER BY p.ID ASC LIMIT 500", '_henkan_hash', $last, 'image/%'));
+                foreach ($ids as $id) { $last = (int) $id; henkan_store_hash($last, $settings); $done++; }
+                if ($done && $done % 5000 === 0) WP_CLI::line( (string) $done );
+            } while (count($ids) === 500);
+            /* translators: %d: Number of images */
+            WP_CLI::line( sprintf( __( '%d fingerprints added.', 'henkan-webp-avif-converter' ), $done ) );
+        }
+
+        $limit  = max(1, (int) \WP_CLI\Utils\get_flag_value($assoc_args, 'limit', 50));
+        $format = (string) \WP_CLI\Utils\get_flag_value($assoc_args, 'format', 'table');
+        $rows = [];
+        foreach (henkan_find_duplicates($limit) as $g) {
+            $rows[] = ['count' => $g['count'], 'ids' => implode(',', $g['ids']), 'hash' => substr($g['hash'], 0, 12)];
+        }
+        if (!$rows) { WP_CLI::success( __( 'No duplicates found.', 'henkan-webp-avif-converter' ) ); return; }
+        \WP_CLI\Utils\format_items(in_array($format, ['table', 'csv', 'json'], true) ? $format : 'table', $rows, ['count', 'ids', 'hash']);
+    }
+
+    /**
+     * Splits the IDs over parallel child processes ("wp henkan convert --worker --ids=...").
+     * The children run as the same user with the same WP-CLI, PHP and --path.
+     */
+    private function run_workers($items, $workers, $assoc_args, $settings) {
+        if (!function_exists('proc_open') || !is_callable('proc_open')) {
+            WP_CLI::error( __( '--workers needs proc_open().', 'henkan-webp-avif-converter' ) );
+        }
+        $runner = [\WP_CLI\Utils\get_php_binary(), class_exists('Phar') && \Phar::running(false) !== '' ? \Phar::running(false) : $GLOBALS['argv'][0]];
+        $chunks = array_chunk($items, (int) ceil(count($items) / $workers));
+        $procs  = [];
+        foreach ($chunks as $n => $chunk) {
+            $cmd = array_merge($runner, ['henkan', 'convert', '--worker', '--ids=' . implode(',', $chunk), '--path=' . untrailingslashit(ABSPATH)]);
+            if (is_multisite()) $cmd[] = '--url=' . home_url('/');
+            if (\WP_CLI\Utils\get_flag_value($assoc_args, 'force', false)) $cmd[] = '--force';
+            foreach (['format', 'quality'] as $flag) {
+                $v = (string) \WP_CLI\Utils\get_flag_value($assoc_args, $flag, '');
+                if ($v !== '' && $v !== '0') $cmd[] = '--' . $flag . '=' . $v;
+            }
+            $pipes = [];
+            // phpcs:ignore Generic.PHP.ForbiddenFunctions.Found -- WP-CLI child processes, array form without shell
+            $proc = proc_open($cmd, [0 => ['pipe', 'r'], 1 => ['pipe', 'w'], 2 => ['pipe', 'w']], $pipes);
+            if (!is_resource($proc)) WP_CLI::error( __( 'Could not start a worker process.', 'henkan-webp-avif-converter' ) );
+            fclose($pipes[0]); // phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fclose -- process pipe
+            stream_set_blocking($pipes[1], false);
+            stream_set_blocking($pipes[2], false);
+            $procs[$n] = ['proc' => $proc, 'pipes' => $pipes, 'out' => '', 'count' => count($chunk), 'done' => false];
+        }
+        /* translators: 1: Number of processes, 2: Number of images */
+        WP_CLI::line( sprintf( __( 'Started %1$d worker processes for %2$d images...', 'henkan-webp-avif-converter' ), count($procs), count($items) ) );
+
+        $sum = ['ok' => 0, 'skipped' => 0, 'failed' => 0, 'bytes' => 0, 'files' => 0];
+        $running = count($procs);
+        while ($running > 0) {
+            $read = [];
+            foreach ($procs as $p) if (!$p['done']) { $read[] = $p['pipes'][1]; $read[] = $p['pipes'][2]; }
+            $w = null; $e = null;
+            if ($read) @stream_select($read, $w, $e, 1);
+            foreach ($procs as $n => &$p) {
+                if ($p['done']) continue;
+                $p['out'] .= (string) stream_get_contents($p['pipes'][1]) . (string) stream_get_contents($p['pipes'][2]); // phpcs:ignore WordPress.WP.AlternativeFunctions.file_get_contents_file_get_contents -- process pipe
+                $status = proc_get_status($p['proc']);
+                if ($status['running']) continue;
+                $p['out'] .= (string) stream_get_contents($p['pipes'][1]) . (string) stream_get_contents($p['pipes'][2]);
+                fclose($p['pipes'][1]); fclose($p['pipes'][2]); // phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fclose -- process pipes
+                proc_close($p['proc']);
+                $p['done'] = true; $running--;
+                $result = null;
+                foreach (preg_split('/\R/', $p['out']) as $line) {
+                    if (strpos($line, 'HENKAN_WORKER ') === 0) { $result = json_decode(substr($line, 14), true); continue; }
+                    if (trim($line) !== '') WP_CLI::line('[' . ($n + 1) . '] ' . $line);
+                }
+                if (is_array($result)) {
+                    foreach ($sum as $k => $v) $sum[$k] += (int) ($result[$k] ?? 0);
+                    /* translators: 1: Worker number, 2: Converted, 3: Kept as original, 4: Failed */
+                    WP_CLI::line( sprintf( __( '[%1$d] finished: %2$d converted, %3$d original kept, %4$d failed.', 'henkan-webp-avif-converter' ), $n + 1, (int) $result['ok'], (int) $result['skipped'], (int) $result['failed'] ) );
+                } else {
+                    $sum['failed'] += $p['count'];
+                    /* translators: %d: Worker number */
+                    WP_CLI::warning( sprintf( __( '[%d] ended without a result.', 'henkan-webp-avif-converter' ), $n + 1 ) );
+                }
+            }
+            unset($p);
+        }
+
+        // Statistics once, in this process (no lost updates between the workers)
+        henkan_add_savings($sum['bytes']);
+        henkan_add_monthly_stat('files', $sum['files']);
+        if (!empty($settings['auto_clear_cache'])) {
+            henkan_trigger_cache_clear();
+            WP_CLI::line( __( 'Cache cleared.', 'henkan-webp-avif-converter' ) );
+        }
+        /* translators: 1: Converted, 2: Kept as original, 3: Failed */
+        $summary = sprintf( __( 'Done. Converted: %1$d, original kept (not smaller): %2$d, failed: %3$d.', 'henkan-webp-avif-converter' ), $sum['ok'], $sum['skipped'], $sum['failed'] );
+        $sum['failed'] ? WP_CLI::warning($summary . ' ' . __( 'Run with --debug=henkan for details.', 'henkan-webp-avif-converter' )) : WP_CLI::success($summary);
     }
 
     /**
@@ -247,7 +411,7 @@ class Henkan_CLI {
                     foreach ($meta['sizes'] as $d) if (!empty($d['file'])) $sources[] = basename($d['file']);
                 }
                 foreach (array_unique($sources) as $name) {
-                    if (!preg_match('/\.(jpe?g|png)$/i', $name) || !file_exists($dir . '/' . $name)) continue;
+                    if (!preg_match('/\.(jpe?g|png|gif)$/i', $name) || !file_exists($dir . '/' . $name)) continue;
                     $stem = $dir . '/' . pathinfo($name, PATHINFO_FILENAME);
                     $conv = [];
                     foreach (['webp', 'avif', 'jxl'] as $f) if (file_exists($stem . '.' . $f)) $conv[] = (int) filesize($stem . '.' . $f);
@@ -266,10 +430,8 @@ class Henkan_CLI {
         $all = ((int) $limit) < 0;
         $batch = $all ? 500 : min(500, max(1, (int)$limit));
         $settings = henkan_get_settings();
-        global $wpdb;
         do {
-            // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- keyset paging over attachments (CLI)
-            $ids = $wpdb->get_col($wpdb->prepare("SELECT ID FROM {$wpdb->posts} WHERE ID > %d AND post_type='attachment' AND post_mime_type IN ('image/jpeg','image/png') AND post_status='inherit' ORDER BY ID ASC LIMIT %d",$after_id,$batch));
+            $ids = henkan_query_source_ids($after_id, $batch, $settings);
             foreach($ids as $id){
                 $id=(int)$id; $after_id=$id;
                 $file = get_attached_file($id);

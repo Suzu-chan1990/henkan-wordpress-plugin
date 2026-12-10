@@ -9,6 +9,7 @@ add_action( 'wp_ajax_henkan_queue_status', 'henkan_queue_status_ajax' );
 add_action( 'wp_ajax_henkan_queue_cancel', 'henkan_queue_cancel' );
 add_action( 'wp_ajax_henkan_revert', 'henkan_ajax_revert' );
 add_action( 'wp_ajax_henkan_revert_batch', 'henkan_ajax_revert_batch' );
+add_action( 'wp_ajax_henkan_duplicates', 'henkan_ajax_duplicates' );
 
 function henkan_queue_start() {
     if ( ! current_user_can( 'manage_options' ) ) wp_send_json_error( [ 'msg' => 'Unauthorized' ] );
@@ -59,12 +60,7 @@ function henkan_scan() {
     if ( $phase === 'ids' ) {
         $after_id = max( 0, absint( $_POST['after_id'] ?? 0 ) );
         $limit = min( 250, max( 25, absint( $_POST['per_page'] ?? 100 ) ) );
-        global $wpdb;
-        // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- keyset paging over attachments, bounded batch
-        $ids = $wpdb->get_col( $wpdb->prepare(
-            "SELECT ID FROM {$wpdb->posts} WHERE ID > %d AND post_type = 'attachment' AND post_mime_type IN ('image/jpeg','image/png') AND post_status = 'inherit' ORDER BY ID ASC LIMIT %d",
-            $after_id, $limit
-        ) );
+        $ids = henkan_query_source_ids( $after_id, $limit, $settings );
         $total_scanned = count( $ids );
 
         foreach ( $ids as $id ) {
@@ -115,7 +111,7 @@ function henkan_scan() {
             foreach ( $iterator as $file ) {
                 if ( $file->isDir() ) continue;
                 $ext = strtolower( $file->getExtension() );
-                if ( ! in_array( $ext, [ 'jpg', 'jpeg', 'png' ], true ) ) continue;
+                if ( ! in_array( $ext, henkan_source_exts( $settings ), true ) ) continue;
                 $seen++;
                 if ( $seen <= $cursor ) continue;
                 if ( $checked >= 5000 || microtime( true ) > $deadline ) { $finished = false; $seen--; break 2; }
@@ -285,4 +281,19 @@ function henkan_ajax_revert_batch() {
     $r = henkan_revert_batch( isset( $_POST['after_id'] ) ? absint( $_POST['after_id'] ) : 0, 50 );
     if ( ! $r['more'] && ! empty( henkan_get_settings()['auto_clear_cache'] ) ) henkan_trigger_cache_clear();
     wp_send_json_success( $r );
+}
+
+// Smart Options: list groups of identical images (report only, nothing is changed)
+function henkan_ajax_duplicates() {
+    if ( ! current_user_can( 'manage_options' ) ) wp_send_json_error( [ 'msg' => 'Unauthorized' ] );
+    check_ajax_referer( 'henkan_convert_nonce', 'nonce' );
+    $groups = [];
+    foreach ( henkan_find_duplicates( 50 ) as $g ) {
+        $items = [];
+        foreach ( $g['ids'] as $id ) {
+            $items[] = [ 'id' => $id, 'title' => get_the_title( $id ), 'edit' => get_edit_post_link( $id, 'raw' ) ];
+        }
+        $groups[] = [ 'count' => $g['count'], 'items' => $items ];
+    }
+    wp_send_json_success( [ 'groups' => $groups ] );
 }

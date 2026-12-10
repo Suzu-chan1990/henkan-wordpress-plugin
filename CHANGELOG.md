@@ -2,6 +2,19 @@
 
 All notable changes to **Henkan - WebP & AVIF Converter** are documented in this file.
 
+## [2.7.0]
+### New
+* **Quality mode:** Besides the fixed quality (unchanged default), "Target fidelity" lets cwebp find the lowest quality per image that still reaches the chosen fidelity (high ~ quality 90, medium ~ 82, economy ~ 75), within adjustable limits (default 70-90). Simple images get smaller, detailed ones keep their quality. Several passes per image, so slower; applies to WebP made with cwebp, all other converters keep the fixed quality. "Re-convert with quality" in the media library always uses the quality entered there.
+* **Presets:** "Standard", "Anime / graphics" (quality 84, effort 6, sharp_yuv) and "Photo" fill in quality, quality mode, WebP effort and sharp_yuv. Nothing changes until you save.
+* **PNG auto:** Encodes PNGs lossy and lossless (WebP and JPEG XL) and keeps the smaller file.
+* **GIF to WebP:** New option "Convert GIF to WebP". Animated GIFs stay animated (gif2webp, Imagick extension or ImageMagick). GIFs only become WebP (no AVIF/JPEG XL) and are not resized. Off by default.
+* **WordPress image sizes as WebP/AVIF:** New option "WordPress image sizes directly as". WordPress (and since 7.2 the browser, for uploads in Chrome/Edge) writes its smaller image sizes in this format itself, so Henkan only converts the main file. Only used when the server's image editor supports the format. Off by default.
+* **Duplicate detection (Smart Options):** Optional SHA-1 fingerprint per image; "Search duplicates" lists identical images with links. Henkan only reports, it never deletes or merges. `wp henkan duplicates [--scan]` for the command line.
+* **Statistics per month:** Space saved and converted images per month (last 24 months), shown as bars in Smart Options and with `wp henkan stats --months=12`. Collected from this version on.
+* **Parallel conversion:** `wp henkan convert --workers=4` splits large runs over up to 8 processes (same user, same WP-CLI). The statistics are written once by the main process, and the cache is purged once at the end.
+
+All new options are off by default; existing settings and output stay the same.
+
 ## [2.6.5]
 ### Compatibility
 * **WordPress 7.2:** Requires WordPress 7.2, tested up to 7.3.

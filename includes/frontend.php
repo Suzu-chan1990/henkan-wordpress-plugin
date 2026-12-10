@@ -49,7 +49,7 @@ function henkan_attachment_image_picture($html, $attachment_id) {
     $settings = henkan_get_settings();
     if (empty($settings['picture_attachment_images'])) return $html;
     if (stripos($html, '<picture') !== false || !preg_match('/^\s*<img\b[^>]*>\s*$/is', $html)) return $html;
-    if (!in_array(get_post_mime_type($attachment_id), ['image/jpeg', 'image/png'], true)) return $html;
+    if (!in_array(get_post_mime_type($attachment_id), henkan_source_mimes(), true)) return $html;
     return henkan_build_picture(trim($html), (int) $attachment_id);
 }
 
@@ -79,7 +79,7 @@ function henkan_build_picture($img, $id = 0) {
     $src = henkan_img_attr($img, 'src');
     if ($src === '') return $img;
     $src = strtok($src, '?#');
-    if (!preg_match('/\.(jpe?g|png)$/i', $src)) return $img;
+    if (!preg_match('/\.(jpe?g|png|gif)$/i', $src)) return $img;
 
     $upload = wp_get_upload_dir();
     if (empty($upload['baseurl']) || strpos($src, $upload['baseurl']) !== 0) {
@@ -118,7 +118,7 @@ function henkan_build_picture($img, $id = 0) {
         $set = [];
         foreach ($candidates as $c) {
             list($url, $descriptor) = $c;
-            if (strpos($url, $upload['baseurl']) !== 0 || !preg_match('/\.(jpe?g|png)$/i', $url)) continue;
+            if (strpos($url, $upload['baseurl']) !== 0 || !preg_match('/\.(jpe?g|png|gif)$/i', $url)) continue;
             $rel  = preg_replace('/\.[^.\/]+$/', '', substr($url, strlen($upload['baseurl'])));
             if (strpos($rel, '..') !== false) continue;
             $path = $upload['basedir'] . $rel . '.' . $fmt;
@@ -172,7 +172,7 @@ function henkan_build_picture_offloaded($img, $id, $src) {
         $set = [];
         foreach ($candidates as $c) {
             list($url, $descriptor) = $c;
-            if (!preg_match('#^https?://#i', $url) || !preg_match('/\.(jpe?g|png)$/i', $url)) continue;
+            if (!preg_match('#^https?://#i', $url) || !preg_match('/\.(jpe?g|png|gif)$/i', $url)) continue;
             $name = pathinfo(wp_parse_url($url, PHP_URL_PATH) ?: '', PATHINFO_FILENAME) . '.' . $fmt;
             // Only files Henkan really created for this attachment (otherwise the browser shows a broken image)
             if (!isset($names[rawurldecode($name)]) && !isset($names[$name])) continue;

@@ -3,7 +3,7 @@ Contributors: Saguya
 Tags: webp, avif, image optimization, pagespeed, converter
 Requires at least: 7.2
 Tested up to: 7.3
-Stable tag: 2.6.5
+Stable tag: 2.7.0
 Requires PHP: 8.4
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
@@ -27,12 +27,14 @@ Most image optimizers rely on slow PHP processing or expensive cloud APIs with m
 * **1-Click Bulk Optimization:** Got a massive existing media library? Process thousands of images with a single click in our beautiful, modern dashboard.
 * **Smart Fallbacks:** Uses fast command line converters (`cwebp`, `avifenc`, `cjxl`, ImageMagick) started without a shell and with a timeout, falling back to GD or the Imagick PHP extension if needed.
 * **Size Check:** Converted files that are not smaller than the original are dropped automatically.
+* **Quality Control:** Fixed quality or a target fidelity per image (WebP), presets for anime/graphics and photos, PNG auto (lossy or lossless, whichever is smaller).
+* **GIF to WebP:** Animated GIFs become animated WebP (optional).
 * **Undo:** Revert single images, a selection or everything – originals are never touched.
 * **Site Health:** Shows which converter works for each format and whether browsers really receive the optimized images.
 * **Cache Auto-Clear:** Works with WP Rocket, W3 Total Cache, WP Super Cache, Autoptimize, LiteSpeed Cache, Kyasshu, WP Fastest Cache, Cache Enabler, Breeze, SiteGround Speed Optimizer, Hummingbird, Comet Cache, Swift Performance, WP-Optimize, Nginx Helper and WP Engine. Conversions automatically trigger a cache purge.
 * **Frontend Delivery:** Automatically serves the optimized images to compatible browsers using modern HTML `<picture>` tags (post content and featured images) or Nginx/Apache rewrites.
 * **Media Offloading:** Works with Advanced Media Offloader (Amazon S3, Cloudflare R2, Backblaze B2, Wasabi, MinIO …): the WebP/AVIF files are offloaded with the image and delivered from the bucket with `<picture>`.
-* **WP-CLI Power:** Built-in commands (`wp henkan convert`, `revert`, `stats`, `repair`) for sysadmins to process massive libraries directly from the terminal without PHP timeouts.
+* **WP-CLI Power:** Built-in commands (`wp henkan convert`, `revert`, `stats`, `duplicates`, `repair`) for sysadmins to process massive libraries directly from the terminal without PHP timeouts, with up to 8 parallel workers.
 * **Global Ready:** 100% translation-ready. Shipped with English, German (`de_DE`), and Japanese (`ja`) out of the box.
 
 ### 🛠️ System Requirements
@@ -42,6 +44,7 @@ To unleash the full speed of Henkan, we recommend:
 * **PHP:** 8.4 or higher
 * **For WebP:** `cwebp` installed on the server (recommended) OR PHP `GD` extension with WebP support.
 * **For AVIF:** `avifenc` (1.0 or newer) or `ImageMagick` (magick) installed OR PHP `GD` extension with AVIF support OR the PHP `Imagick` extension with AVIF support.
+* **For animated GIF to WebP (optional):** `gif2webp` (part of the WebP tools) OR ImageMagick / the PHP `Imagick` extension.
 * Command line converters need `proc_open()` (or `exec()`) to be enabled. Without them, GD or Imagick is used.
 
 == Installation ==
@@ -90,6 +93,18 @@ Filters: `henkan_quality` ($quality, $format, $size_name, $id, $source), `henkan
 3. Seamless integration into the WordPress Media Library.
 
 == Changelog ==
+
+= 2.7.0 =
+* **Quality mode:** Besides the fixed quality (unchanged default), "Target fidelity" lets cwebp find the lowest quality per image that still reaches the chosen fidelity (high ~ quality 90, medium ~ 82, economy ~ 75), within adjustable limits (default 70-90). Simple images get smaller, detailed ones keep their quality. Several passes per image, so slower; applies to WebP made with cwebp, all other converters keep the fixed quality. "Re-convert with quality" in the media library always uses the quality entered there.
+* **Presets:** "Standard", "Anime / graphics" (quality 84, effort 6, sharp_yuv) and "Photo" fill in quality, quality mode, WebP effort and sharp_yuv. Nothing changes until you save.
+* **PNG auto:** Encodes PNGs lossy and lossless (WebP and JPEG XL) and keeps the smaller file.
+* **GIF to WebP:** New option "Convert GIF to WebP". Animated GIFs stay animated (gif2webp, Imagick extension or ImageMagick). GIFs only become WebP (no AVIF/JPEG XL) and are not resized. Off by default.
+* **WordPress image sizes as WebP/AVIF:** New option "WordPress image sizes directly as". WordPress (and since 7.2 the browser, for uploads in Chrome/Edge) writes its smaller image sizes in this format itself, so Henkan only converts the main file. Only used when the server's image editor supports the format. Off by default.
+* **Duplicate detection (Smart Options):** Optional SHA-1 fingerprint per image; "Search duplicates" lists identical images with links. Henkan only reports, it never deletes or merges. `wp henkan duplicates [--scan]` for the command line.
+* **Statistics per month:** Space saved and converted images per month (last 24 months), shown as bars in Smart Options and with `wp henkan stats --months=12`. Collected from this version on.
+* **Parallel conversion:** `wp henkan convert --workers=4` splits large runs over up to 8 processes (same user, same WP-CLI). The statistics are written once by the main process, and the cache is purged once at the end.
+
+All new options are off by default; existing settings and output stay the same.
 
 = 2.6.5 =
 ### Compatibility

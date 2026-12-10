@@ -127,7 +127,7 @@ function henkan_health_rewrite_probe() {
     $ids = $wpdb->get_col( $wpdb->prepare( 'SELECT attachment_id FROM %i ORDER BY attachment_id DESC LIMIT %d', $table, 20 ) );
     foreach ( $ids as $id ) {
         $file = get_attached_file( (int) $id );
-        if ( ! $file || ! file_exists( $file ) || ! preg_match( '/\.(jpe?g|png)$/i', $file ) ) continue;
+        if ( ! $file || ! file_exists( $file ) || ! preg_match( '/\.(jpe?g|png|gif)$/i', $file ) ) continue;
         $stem = dirname( $file ) . '/' . pathinfo( $file, PATHINFO_FILENAME );
         if ( ! file_exists( $stem . '.avif' ) && ! file_exists( $stem . '.webp' ) && ! file_exists( $stem . '.jxl' ) ) continue;
 
