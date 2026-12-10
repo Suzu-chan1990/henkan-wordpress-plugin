@@ -2,6 +2,15 @@
 
 All notable changes to **Henkan - WebP & AVIF Converter** are documented in this file.
 
+## [2.6.5]
+### Compatibility
+* **WordPress 7.2:** Requires WordPress 7.2, tested up to 7.3.
+* **Uploads processed in the browser:** Since WordPress 7.2, Chrome/Edge create the image sizes in the browser also in the media library and the media modal (before only in the block editor). WordPress then fires the upload hook twice: right after the upload, before the sizes exist, and again when all sizes are written. Henkan now waits for that second pass, and it no longer stops there when the main file is already converted, so the image sizes are converted too. Server-side uploads (other browsers, WP-CLI, imports) work as before.
+
+## [2.6.4]
+### Code Quality
+* **Code quality (Plugin Check):** Documented the converter process pipes (`fread`/`fclose`, WP_Filesystem has no stream API) and the third-party purge hooks of the cache plugins plus the core filter `https_local_ssl_verify`. No functional change.
+
 ## [2.6.3]
 ### Compatibility
 * **Media offloading (Advanced Media Offloader):** Henkan now lists its WebP/AVIF/JXL files in the attachment metadata (`sources`, the format of Modern Image Formats). Advanced Media Offloader uploads them to the bucket together with the image (upload, bulk offload, WP-CLI) and deletes them again with "Mirror Delete". No change in the offload plugin is needed.

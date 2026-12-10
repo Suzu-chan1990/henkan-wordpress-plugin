@@ -137,6 +137,7 @@ function henkan_health_rewrite_probe() {
             'timeout'     => 5,
             'redirection' => 2,
             'headers'     => [ 'Accept' => 'image/avif,image/webp,image/jxl,*/*;q=0.8' ],
+            // phpcs:ignore WordPress.NamingConventions.PrefixAllGlobals.NonPrefixedHooknameFound -- WordPress core filter
             'sslverify'   => apply_filters( 'https_local_ssl_verify', false ),
             'limit_response_size' => 1024,
         ] );

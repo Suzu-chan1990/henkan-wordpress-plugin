@@ -1,9 +1,9 @@
 === Henkan - WebP & AVIF Converter ===
 Contributors: Saguya
 Tags: webp, avif, image optimization, pagespeed, converter
-Requires at least: 7.1
-Tested up to: 7.2
-Stable tag: 2.6.3
+Requires at least: 7.2
+Tested up to: 7.3
+Stable tag: 2.6.5
 Requires PHP: 8.4
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
@@ -38,7 +38,7 @@ Most image optimizers rely on slow PHP processing or expensive cloud APIs with m
 ### 🛠️ System Requirements
 
 To unleash the full speed of Henkan, we recommend:
-* **WordPress:** 7.1 or higher
+* **WordPress:** 7.2 or higher
 * **PHP:** 8.4 or higher
 * **For WebP:** `cwebp` installed on the server (recommended) OR PHP `GD` extension with WebP support.
 * **For AVIF:** `avifenc` (1.0 or newer) or `ImageMagick` (magick) installed OR PHP `GD` extension with AVIF support OR the PHP `Imagick` extension with AVIF support.
@@ -90,6 +90,14 @@ Filters: `henkan_quality` ($quality, $format, $size_name, $id, $source), `henkan
 3. Seamless integration into the WordPress Media Library.
 
 == Changelog ==
+
+= 2.6.5 =
+### Compatibility
+* **WordPress 7.2:** Requires WordPress 7.2, tested up to 7.3.
+* **Uploads processed in the browser:** Since WordPress 7.2, Chrome/Edge create the image sizes in the browser also in the media library and the media modal (before only in the block editor). WordPress then fires the upload hook twice: right after the upload, before the sizes exist, and again when all sizes are written. Henkan now waits for that second pass, and it no longer stops there when the main file is already converted, so the image sizes are converted too. Server-side uploads (other browsers, WP-CLI, imports) work as before.
+
+= 2.6.4 =
+* **Code quality (Plugin Check):** Documented the converter process pipes (`fread`/`fclose`, WP_Filesystem has no stream API) and the third-party purge hooks of the cache plugins plus the core filter `https_local_ssl_verify`. No functional change.
 
 = 2.6.3 =
 * **Media offloading (Advanced Media Offloader):** Henkan now lists its WebP/AVIF/JXL files in the attachment metadata (`sources`, the format of Modern Image Formats). Advanced Media Offloader uploads them to the bucket together with the image (upload, bulk offload, WP-CLI) and deletes them again with "Mirror Delete". No change in the offload plugin is needed.

@@ -1,7 +1,29 @@
 <?php
 defined( 'ABSPATH' ) || exit;
 
-add_filter( 'wp_generate_attachment_metadata', 'henkan_handle_upload', 10, 2 );
+add_filter( 'wp_generate_attachment_metadata', 'henkan_handle_upload', 10, 3 );
+add_filter( 'rest_request_before_callbacks', 'henkan_detect_client_side_upload', 10, 3 );
+
+/**
+ * Client-side media processing (WordPress 7.1 block editor, 7.2+ also media library and modal):
+ * the browser uploads the original with generate_sub_sizes=false, then sideloads the sub-sizes
+ * (and a -scaled copy) and finally calls /wp/v2/media/{id}/finalize, which fires
+ * wp_generate_attachment_metadata again with context 'update'. Remember such uploads so the
+ * conversion waits for that final pass instead of renaming/deleting the main file before the
+ * sideloads arrive.
+ */
+function henkan_detect_client_side_upload( $response, $handler, $request ) {
+    if (
+        $request instanceof WP_REST_Request &&
+        'POST' === $request->get_method() &&
+        '/wp/v2/media' === untrailingslashit( $request->get_route() ) &&
+        $request->has_param( 'generate_sub_sizes' ) &&
+        ! rest_sanitize_boolean( $request->get_param( 'generate_sub_sizes' ) )
+    ) {
+        $GLOBALS['henkan_client_side_upload'] = true;
+    }
+    return $response;
+}
 
 // CORRECT GENERATION ORDER
 function henkan_target_formats( $settings ) {
@@ -39,19 +61,26 @@ function henkan_get_primary_format( $generated ) {
  * Max Output Width, Quality by Image Size and the size check also apply to uploads.
  * The returned $metadata is what WordPress saves, so all main file / size changes are mirrored here.
  */
-function henkan_handle_upload( $metadata, $attachment_id ) {
+function henkan_handle_upload( $metadata, $attachment_id, $context = 'create' ) {
     $settings = henkan_get_settings();
     if ( empty( henkan_target_formats( $settings ) ) ) return $metadata;
 
+    // Client-side upload: sub-sizes do not exist yet, convert in the final 'update' pass
+    if ( 'create' === $context && ! empty( $GLOBALS['henkan_client_side_upload'] ) ) return $metadata;
+
     $file = get_attached_file( $attachment_id );
     if ( ! $file || ! file_exists( $file ) ) return $metadata;
-
-    $ext = strtolower( pathinfo( $file, PATHINFO_EXTENSION ) );
-    if ( ! in_array( $ext, [ 'jpg', 'jpeg', 'png' ], true ) ) return $metadata;
     if ( henkan_is_file_excluded( $file ) ) return $metadata;
 
     $base_dir = dirname( $file );
-    $res = henkan_convert_file( $file, $attachment_id, 'original' );
+    $res = [ 'success' => false, 'generated' => [], 'failed' => [], 'skipped' => [] ];
+
+    // Main file: only while it is still the JPEG/PNG. In a later pass (e.g. the 'update' pass of a
+    // client-side upload) it may already be converted, but its sub-sizes still need converting.
+    $ext = strtolower( pathinfo( $file, PATHINFO_EXTENSION ) );
+    if ( in_array( $ext, [ 'jpg', 'jpeg', 'png' ], true ) ) {
+        $res = henkan_convert_file( $file, $attachment_id, 'original' );
+    }
 
     if ( ! empty( $res['success'] ) && empty( $settings['keep_original'] ) && ! empty( $metadata['file'] ) ) {
         // henkan_convert_file() already switched _wp_attached_file to the new main file
@@ -61,7 +90,7 @@ function henkan_handle_upload( $metadata, $attachment_id ) {
 
     if ( ! empty( $metadata['sizes'] ) && is_array( $metadata['sizes'] ) ) {
         foreach ( $metadata['sizes'] as $size_name => $data ) {
-            if ( empty( $data['file'] ) ) continue;
+            if ( empty( $data['file'] ) || ! preg_match( '/\.(jpe?g|png)$/i', $data['file'] ) ) continue;
             $thumb_file = $base_dir . '/' . $data['file'];
             if ( ! file_exists( $thumb_file ) ) continue;
             $r = henkan_convert_file( $thumb_file, $attachment_id, $size_name );
@@ -158,6 +187,7 @@ function henkan_run_cmd( array $cmd, $timeout = 0, &$stderr = null ) {
             $stderr = 'could not start ' . $cmd[0];
             return -1;
         }
+        // phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fclose -- pipe of the converter child process, WP_Filesystem has no stream API
         fclose( $pipes[0] );
         stream_set_blocking( $pipes[1], false );
         stream_set_blocking( $pipes[2], false );
@@ -171,6 +201,7 @@ function henkan_run_cmd( array $cmd, $timeout = 0, &$stderr = null ) {
             // Wait up to 0.2 s for output instead of busy polling; drain stdout so the child never blocks
             if ( @stream_select( $read, $w, $e, 0, 200000 ) ) {
                 foreach ( $read as $r ) {
+                    // phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fread -- pipe of the converter child process, WP_Filesystem has no stream API
                     $chunk = (string) fread( $r, 8192 );
                     if ( $r === $pipes[2] && strlen( $stderr ) < 4096 ) $stderr .= $chunk;
                 }
@@ -189,7 +220,9 @@ function henkan_run_cmd( array $cmd, $timeout = 0, &$stderr = null ) {
             }
         }
         if ( strlen( $stderr ) < 4096 ) $stderr .= (string) stream_get_contents( $pipes[2] );
+        // phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fclose -- pipe of the converter child process, WP_Filesystem has no stream API
         fclose( $pipes[1] );
+        // phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fclose -- pipe of the converter child process, WP_Filesystem has no stream API
         fclose( $pipes[2] );
         proc_close( $proc );
         $stderr = henkan_short_error( $stderr );
@@ -918,14 +951,17 @@ function henkan_cache_plugins() {
         ],
         // LiteSpeed Cache 3+: public purge hook; the old LiteSpeed_Cache_API class only for old versions
         'LiteSpeed Cache'     => [
+            // phpcs:ignore WordPress.NamingConventions.PrefixAllGlobals.NonPrefixedHooknameFound -- public purge hook of LiteSpeed Cache
             static fn() => has_action( 'litespeed_purge_all' ) || class_exists( 'LiteSpeed_Cache_API' ),
             static function () {
+                // phpcs:ignore WordPress.NamingConventions.PrefixAllGlobals.NonPrefixedHooknameFound -- public purge hook of LiteSpeed Cache
                 if ( has_action( 'litespeed_purge_all' ) ) do_action( 'litespeed_purge_all' );
                 elseif ( method_exists( 'LiteSpeed_Cache_API', 'purge_all' ) ) LiteSpeed_Cache_API::purge_all();
             },
         ],
         'Kyasshu'             => [
             static fn() => function_exists( 'kyasshu_purge_all' ),
+            // phpcs:ignore WordPress.NamingConventions.PrefixAllGlobals.NonPrefixedHooknameFound -- public purge hook of Kyasshu
             static function () { do_action( 'kyasshu_flush' ); },
         ],
         'WP Fastest Cache'    => [
@@ -934,10 +970,12 @@ function henkan_cache_plugins() {
         ],
         'Cache Enabler'       => [
             static fn() => class_exists( 'Cache_Enabler' ),
+            // phpcs:ignore WordPress.NamingConventions.PrefixAllGlobals.NonPrefixedHooknameFound -- public purge hook of Cache Enabler
             static function () { do_action( 'cache_enabler_clear_complete_cache' ); },
         ],
         'Breeze'              => [
             static fn() => defined( 'BREEZE_VERSION' ),
+            // phpcs:ignore WordPress.NamingConventions.PrefixAllGlobals.NonPrefixedHooknameFound -- public purge hook of Breeze
             static function () { do_action( 'breeze_clear_all_cache' ); },
         ],
         'SiteGround Speed Optimizer' => [
@@ -946,6 +984,7 @@ function henkan_cache_plugins() {
         ],
         'Hummingbird'         => [
             static fn() => defined( 'WPHB_VERSION' ),
+            // phpcs:ignore WordPress.NamingConventions.PrefixAllGlobals.NonPrefixedHooknameFound -- public purge hook of Hummingbird
             static function () { do_action( 'wphb_clear_page_cache' ); },
         ],
         'Comet Cache'         => [
@@ -961,7 +1000,9 @@ function henkan_cache_plugins() {
             static function () { wpo_cache_flush(); },
         ],
         'Nginx Helper'        => [
+            // phpcs:ignore WordPress.NamingConventions.PrefixAllGlobals.NonPrefixedHooknameFound -- public purge hook of Nginx Helper
             static fn() => has_action( 'rt_nginx_helper_purge_all' ),
+            // phpcs:ignore WordPress.NamingConventions.PrefixAllGlobals.NonPrefixedHooknameFound -- public purge hook of Nginx Helper
             static function () { do_action( 'rt_nginx_helper_purge_all' ); },
         ],
         'WP Engine'           => [
