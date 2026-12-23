@@ -4,11 +4,11 @@ Tags: webp, avif, image optimization, pagespeed, converter
 Requires at least: 7.2
 Tested up to: 7.3
 Stable tag: 2.7.1
-Requires PHP: 8.4
+Requires PHP: 8.3
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
-Henkan is a high-performance plugin that automatically converts your media library images to next-generation formats like WebP and AVIF.
+Henkan is a high-performance plugin that automatically converts your media library images to next-generation formats like WebP, AVIF and JPEG XL.
 
 == Description ==
 
@@ -43,7 +43,7 @@ Most image optimizers rely on slow PHP processing or expensive cloud APIs with m
 
 To unleash the full speed of Henkan, we recommend:
 * **WordPress:** 7.2 or higher
-* **PHP:** 8.4 or higher
+* **PHP:** 8.3 or higher
 * **For WebP:** `cwebp` installed on the server (recommended) OR PHP `GD` extension with WebP support.
 * **For AVIF:** `avifenc` (1.0 or newer) or `ImageMagick` (magick) installed OR PHP `GD` extension with AVIF support OR the PHP `Imagick` extension with AVIF support.
 * **For animated GIF to WebP (optional):** `gif2webp` (part of the WebP tools) OR ImageMagick / the PHP `Imagick` extension.
@@ -99,13 +99,13 @@ Filters: `henkan_quality` ($quality, $format, $size_name, $id, $source), `henkan
 
 = 2.7.1 =
 ### Fixes
-* **Same file name:** With "Keep Originals" off, a second upload with the same name (e.g. another cover.jpg) got the WebP of the first image, and the new file was deleted. New uploads now get the next free number (cover-1.jpg) if a converted file with that name is in use. The same applies to photo.jpg and photo.png. If a file with the target name already belongs to another image, Henkan keeps the original and shows the reason in the media library. `wp henkan verify --shared` lists files used by more than one attachment.
+* **Same file name:** With "Keep Originals" off, a second upload with the same name (e.g. another cover.jpg) got the WebP of the first image, and the new file was deleted. New uploads now get the next free number (cover-1.jpg) if a converted file with that name is in use. The same applies to photo.jpg and photo.png. If a file with the target name already belongs to another image, Henkan keeps the original and shows the reason in the media library. Reverting or deleting an image never removes a file that another image with the same name still needs. `wp henkan verify --shared` lists files used by more than one attachment.
 * **Colors:** Images with an Adobe RGB, Display P3, CMYK or other non-sRGB profile looked pale or wrong after the conversion, because the profile was dropped. They are now converted to sRGB first (PHP Imagick extension). Without Imagick, an RGB profile stays in the converted file (WebP always, AVIF with avifenc). sRGB images are converted exactly as before.
 * **Deleted images:** Deleting an image in the media library left its converted WebP/AVIF/JXL files on the server. They are now deleted with it.
 
 ### New
-* **Safety check before deleting originals:** With "Keep Originals" off, every converted file is opened and compared with its source (size and picture) before the JPEG/PNG is deleted. If something is wrong, the original stays and the image is marked as failed with the reason. Filter: `henkan_safe_delete`.
-* **`wp henkan verify`:** Checks existing converted files for missing, incomplete or unreadable ones. It only reports, nothing is changed. Works in steps (`--limit`, `--after-id`) or for selected images (`--ids`).
+* **Safety check before deleting originals:** With "Keep Originals" off, every converted file is opened and compared with its source (size and picture) before the JPEG/PNG is deleted. If something is wrong, the original stays and the image is marked as failed with the reason. The original also stays if the server cannot open the files for the comparison (missing decoder or not enough memory); the media library and Site Health show it. Filter: `henkan_safe_delete`.
+* **`wp henkan verify`:** Checks existing converted files for missing, incomplete or unreadable ones. It only reports, nothing is changed. Files this server cannot open are counted separately. Works in steps (`--limit`, `--after-id`) or for selected images (`--ids`).
 * **Resize uploaded WebP images:** Optional switch below "Max Output Width". New WebP uploads wider than the maximum are scaled down once. With "Keep Originals" the uploaded file stays on the server. Animated images are skipped. Off by default.
 * **Similar images:** Duplicate detection also finds the same picture in another size or compression (visual fingerprint, stored in the existing Henkan table). Strongly changed copies can be missed. Shown in Smart Options and with `wp henkan duplicates --similar`; run `wp henkan duplicates --scan` once for existing images. Henkan only reports, it never deletes.
 

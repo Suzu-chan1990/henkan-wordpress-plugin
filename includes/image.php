@@ -61,34 +61,120 @@ function henkan_unique_filename( $filename, $ext, $dir, $callback = null, $alt_f
     return $new . $suffix;
 }
 
-/**
- * ID of another attachment whose main file has the same name with another extension, e.g.
- * photo.webp or photo.jpg for photo.png. Both use the same names for their converted files.
- */
-function henkan_name_twin( $id ) {
-    static $cache = [];
-    $rel = (string) get_post_meta( $id, '_wp_attached_file', true );
-    if ( $rel === '' ) return 0;
-    if ( isset( $cache[ $rel ] ) ) return $cache[ $rel ];
-    $stem  = preg_replace( '/\.[^.\/]+$/', '', $rel );
-    $names = [];
-    foreach ( [ 'webp', 'avif', 'jxl', 'jpg', 'jpeg', 'png', 'gif', 'JPG', 'JPEG', 'PNG', 'GIF' ] as $e ) {
-        if ( $stem . '.' . $e !== $rel ) $names[] = $stem . '.' . $e;
-    }
+/** True if any attachment has a WebP/AVIF/JXL main file, i.e. a converted file can be an only copy. */
+function henkan_has_modern_attachments() {
+    static $yes = false;
+    if ( $yes ) return true;
     global $wpdb;
-    $in = implode( ',', array_fill( 0, count( $names ), '%s' ) );
-    // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.PreparedSQLPlaceholders.UnfinishedPrepare, WordPress.DB.PreparedSQLPlaceholders.ReplacementsWrongNumber -- only runs for a suspected name conflict; $in only holds %s placeholders
-    $rows = $wpdb->get_results( $wpdb->prepare( "SELECT post_id, meta_value FROM {$wpdb->postmeta} WHERE meta_key = '_wp_attached_file' AND meta_value IN ($in) AND post_id <> %d", array_merge( $names, [ (int) $id ] ) ) );
-    foreach ( (array) $rows as $r ) {
-        // The database ignores upper/lower case, file systems usually do not
-        if ( in_array( $r->meta_value, $names, true ) ) return $cache[ $rel ] = (int) $r->post_id;
-    }
-    return $cache[ $rel ] = 0;
+    // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- cheap existence check, stops at the first hit
+    $yes = (bool) $wpdb->get_var( "SELECT ID FROM {$wpdb->posts} WHERE post_type = 'attachment' AND post_mime_type IN ('image/webp', 'image/avif', 'image/jxl') LIMIT 1" );
+    return $yes;
 }
 
-/** True if the converted file $path next to $source shows the picture of another attachment. */
-function henkan_is_foreign_file( $path, $source, $id ) {
-    return henkan_check_output( $path, $source, true ) !== '' && henkan_name_twin( $id ) > 0;
+/**
+ * IDs of other attachments whose main file has the same name with another extension, e.g.
+ * photo.webp or photo.jpg for photo.png. They use the same names for their converted files.
+ *
+ * The database is only asked if such a file exists on disk (there is no index for this search).
+ *
+ * @param bool $modern_only Only attachments with a WebP/AVIF/JXL main file, read once per upload
+ *                          folder and process (for runs over the whole library).
+ * @return int[]
+ */
+function henkan_name_twins( $id, $modern_only = false ) {
+    $rel  = (string) get_post_meta( $id, '_wp_attached_file', true );
+    $file = (string) get_attached_file( $id );
+    if ( $rel === '' || $file === '' ) return [];
+    $dir  = dirname( $file ) . '/';
+    $sub  = strpos( $rel, '/' ) !== false ? dirname( $rel ) . '/' : '';
+    $stem = preg_replace( '/-(scaled|rotated)$/', '', pathinfo( $rel, PATHINFO_FILENAME ) );
+    $names = [];
+    foreach ( [ '', '-scaled', '-rotated' ] as $suffix ) {
+        foreach ( [ 'jpg', 'jpeg', 'png', 'gif', 'webp', 'avif', 'jxl' ] as $e ) {
+            $found = henkan_sibling( $dir . $stem . $suffix, $e );
+            if ( $found === '' || basename( $found ) === basename( $rel ) ) continue;
+            if ( in_array( $e, [ 'webp', 'avif', 'jxl' ], true ) && ! henkan_has_modern_attachments() ) continue;
+            $names[] = $sub . basename( $found );
+        }
+    }
+    if ( empty( $names ) ) return [];
+
+    global $wpdb;
+    if ( $modern_only ) {
+        static $folder = null, $mains = [];
+        if ( ! henkan_has_modern_attachments() ) return [];
+        if ( $folder !== $sub ) {
+            // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- one search per upload folder
+            $rows   = $wpdb->get_results( $wpdb->prepare( "SELECT post_id, meta_value FROM {$wpdb->postmeta} WHERE meta_key = '_wp_attached_file' AND meta_value LIKE %s AND ( meta_value LIKE %s OR meta_value LIKE %s OR meta_value LIKE %s )", $wpdb->esc_like( $sub ) . '%', '%.webp', '%.avif', '%.jxl' ) );
+            $folder = $sub;
+            $mains  = [];
+            foreach ( (array) $rows as $r ) $mains[ $r->meta_value ][] = (int) $r->post_id;
+        }
+        $ids = [];
+        foreach ( $names as $name ) $ids = array_merge( $ids, $mains[ $name ] ?? [] );
+        return array_values( array_diff( array_unique( $ids ), [ (int) $id ] ) );
+    }
+
+    $in = implode( ',', array_fill( 0, count( $names ), '%s' ) );
+    // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.PreparedSQLPlaceholders.UnfinishedPrepare, WordPress.DB.PreparedSQLPlaceholders.ReplacementsWrongNumber -- only runs if files with the same name exist; $in only holds %s placeholders
+    $rows = $wpdb->get_results( $wpdb->prepare( "SELECT post_id, meta_value FROM {$wpdb->postmeta} WHERE meta_key = '_wp_attached_file' AND meta_value IN ($in) AND post_id <> %d", array_merge( $names, [ (int) $id ] ) ) );
+    $ids = [];
+    foreach ( (array) $rows as $r ) {
+        // The database ignores upper/lower case, file systems usually do not
+        if ( in_array( $r->meta_value, $names, true ) ) $ids[] = (int) $r->post_id;
+    }
+    return array_values( array_unique( $ids ) );
+}
+
+/** File names WordPress itself uses for an attachment: main file and sizes, no Henkan extras. */
+function henkan_attachment_files( $id ) {
+    $names = [ basename( (string) get_attached_file( $id ) ) ];
+    $meta  = wp_get_attachment_metadata( $id );
+    if ( ! empty( $meta['sizes'] ) && is_array( $meta['sizes'] ) ) {
+        foreach ( $meta['sizes'] as $size ) if ( ! empty( $size['file'] ) ) $names[] = basename( $size['file'] );
+    }
+    return $names;
+}
+
+/** True if WordPress uses the converted file $path for one of the attachments $twins: their original is gone. */
+function henkan_is_only_copy( $path, $twins ) {
+    foreach ( $twins as $twin ) {
+        if ( in_array( basename( $path ), henkan_attachment_files( $twin ), true ) ) return true;
+    }
+    return false;
+}
+
+/**
+ * True if one of the attachments $twins still needs the converted file $path: it is their only
+ * copy, or it shows the picture of THEIR original. For deleting an attachment, whose own original
+ * may be gone. If the pictures cannot be compared, the file counts as needed.
+ */
+function henkan_is_needed_by( $path, $twins ) {
+    if ( henkan_is_only_copy( $path, $twins ) ) return true;
+    foreach ( $twins as $twin ) {
+        foreach ( henkan_attachment_files( $twin ) as $name ) {
+            if ( pathinfo( $name, PATHINFO_FILENAME ) !== pathinfo( $path, PATHINFO_FILENAME ) ) continue;
+            $source = dirname( $path ) . '/' . $name;
+            if ( ! file_exists( $source ) ) continue;
+            $reason = henkan_check_output( $path, $source, true );
+            if ( $reason === '' || henkan_is_unchecked( $reason ) ) return true;
+        }
+    }
+    return false;
+}
+
+/** True if henkan_check_output() found no fault, but could not finish the check either. */
+function henkan_is_unchecked( $reason ) {
+    return str_starts_with( $reason, 'not checked' );
+}
+
+/** True if this server can open files of a format, which is needed to check them. */
+function henkan_can_open( $fmt ) {
+    $gd   = [ 'webp' => 'imagecreatefromwebp', 'avif' => 'imagecreatefromavif' ];
+    $bins = [ 'webp' => 'dwebp', 'avif' => 'avifdec', 'jxl' => 'djxl' ];
+    return ( isset( $gd[ $fmt ] ) && function_exists( $gd[ $fmt ] ) )
+        || henkan_imagick_supports( $fmt )
+        || henkan_binary_available( $bins[ $fmt ], $fmt === 'webp' ? '-version' : '--version' );
 }
 
 /** Content (or the first $length bytes) of a local file, '' on failure. */
@@ -402,7 +488,8 @@ function henkan_pixels( $file, $w, $h, $use_binaries = true ) {
  * @param string $source Image it was made from; '' = only check the file itself.
  * @param bool   $loose  Only compare the aspect ratio (the file may be from a run with another
  *                       "Max Output Width").
- * @return string '' if everything is fine, otherwise the reason.
+ * @return string '' only if everything was checked and is fine, otherwise the reason. If the server
+ *                cannot open or compare the files, it starts with "not checked", see henkan_is_unchecked().
  */
 function henkan_check_output( $file, $source = '', $loose = false ) {
     clearstatcache( true, $file );
@@ -421,17 +508,21 @@ function henkan_check_output( $file, $source = '', $loose = false ) {
 
     $b = henkan_pixels( $file, 16, 16 );
     if ( $b === false ) return 'file cannot be opened';
-    if ( $source === '' || ! file_exists( $source ) ) return '';
+    if ( $b === null ) return 'not checked: this server cannot open ' . strtoupper( $ext ) . ' files of this size';
+    if ( $source === '' ) return '';
+    if ( ! file_exists( $source ) ) return 'not checked: original missing';
 
-    // avifenc and ImageMagick may store the EXIF rotation differently: sizes and pixels are not comparable
-    $ds = @getimagesize( $source );
+    // AVIF/JXL encoders may apply the EXIF rotation of a photo: then the picture may be turned
+    $ds     = @getimagesize( $source );
+    $turned = false;
     if ( $ext !== 'webp' && function_exists( 'exif_read_data' ) && $ds && $ds[2] === IMAGETYPE_JPEG ) {
-        $exif = @exif_read_data( $source );
-        if ( ! empty( $exif['Orientation'] ) && (int) $exif['Orientation'] > 1 ) return '';
+        $exif   = @exif_read_data( $source );
+        $turned = ! empty( $exif['Orientation'] ) && (int) $exif['Orientation'] > 1;
     }
 
     $df = @getimagesize( $file );
     if ( $ds && $df && ! empty( $df[0] ) && ! empty( $df[1] ) ) {
+        if ( $turned && ( $ds[0] > $ds[1] ) !== ( $df[0] > $df[1] ) ) $ds = [ $ds[1], $ds[0] ];
         if ( $loose ) {
             // 2 % or 2 pixels (rounding of small sizes)
             $same = abs( ( $ds[0] / $ds[1] ) / ( $df[0] / $df[1] ) - 1 ) < 0.02 || abs( $df[1] - $ds[1] * $df[0] / $ds[0] ) < 2;
@@ -441,11 +532,26 @@ function henkan_check_output( $file, $source = '', $loose = false ) {
         if ( ! $same ) return 'image size differs from the original';
     }
 
-    $a = is_array( $b ) ? henkan_pixels( $source, 16, 16 ) : null;
-    if ( ! is_array( $a ) || count( $a ) !== count( $b ) ) return '';
-    $sum = 0;
-    foreach ( $a as $i => $v ) $sum += abs( $v - $b[ $i ] );
-    return $sum / count( $a ) > 8 ? 'picture differs from the original' : '';
+    $a = henkan_pixels( $source, 16, 16 );
+    if ( ! is_array( $a ) || count( $a ) !== count( $b ) ) return 'not checked: this server cannot open the original for the comparison';
+
+    // Average difference per color value; turned photos match in one of the 8 orientations
+    $best = 255;
+    for ( $o = 0; $o < ( $turned ? 8 : 1 ); $o++ ) {
+        $sum = 0;
+        for ( $y = 0; $y < 16; $y++ ) {
+            for ( $x = 0; $x < 16; $x++ ) {
+                $u = $o & 1 ? 15 - $x : $x;
+                $v = $o & 2 ? 15 - $y : $y;
+                if ( $o & 4 ) [ $u, $v ] = [ $v, $u ];
+                $p = ( $y * 16 + $x ) * 3;
+                $q = ( $v * 16 + $u ) * 3;
+                for ( $c = 0; $c < 3; $c++ ) $sum += abs( $a[ $q + $c ] - $b[ $p + $c ] );
+            }
+        }
+        $best = min( $best, $sum / 768 );
+    }
+    return $best > 8 ? 'picture differs from the original' : '';
 }
 
 // ============================================================

@@ -319,7 +319,8 @@ class Henkan_CLI {
      * : Max. number of images (default 1000, -1 = all).
      *
      * [--after-id=<id>]
-     * : Start after this attachment ID.
+     * : Start after this attachment ID (not a number of images). The command prints the ID for the
+     *   next step.
      *
      * [--ids=<ids>]
      * : Comma-separated attachment IDs; ignores --limit and --after-id.
@@ -356,7 +357,7 @@ class Henkan_CLI {
         $ids   = $this->parse_ids($assoc_args);
         $limit = (int) \WP_CLI\Utils\get_flag_value($assoc_args, 'limit', 1000);
         $last  = max(0, (int) \WP_CLI\Utils\get_flag_value($assoc_args, 'after-id', 0));
-        $images = 0; $files = 0; $more = false;
+        $images = 0; $files = 0; $more = false; $unchecked = 0;
         do {
             $batch = $ids !== null ? $ids : [];
             if ($ids === null) {
@@ -387,13 +388,18 @@ class Henkan_CLI {
                     // CMYK originals cannot be compared directly, their converted copy is sRGB
                     if ($source !== '' && file_exists($source) && henkan_icc_kind(henkan_read_icc($source)) !== 'srgb') $source = '';
                     $reason = henkan_check_output($dir . '/' . $name, $source, true);
-                    if ($reason !== '') $rows[] = ['id' => $last, 'file' => $name, 'problem' => $reason];
+                    if (henkan_is_unchecked($reason)) $unchecked++;
+                    elseif ($reason !== '') $rows[] = ['id' => $last, 'file' => $name, 'problem' => $reason];
                 }
             }
             wp_cache_flush_runtime();
         } while ($ids === null && count($batch) === $size);
 
         if ($rows) \WP_CLI\Utils\format_items($format, $rows, ['id', 'file', 'problem']);
+        if ($unchecked) {
+            /* translators: %d: Number of files */
+            WP_CLI::warning( sprintf( __( '%d files could not be checked: this server cannot open them (missing GD/Imagick support or decoder, or image too large).', 'henkan-webp-avif-converter' ), $unchecked ) );
+        }
         if ($format !== 'table') return; // keep csv/json output clean
         if ($more) {
             /* translators: %d: Attachment ID */

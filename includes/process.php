@@ -95,7 +95,8 @@ function henkan_handle_upload( $metadata, $attachment_id, $context = 'create' ) 
             $thumb_file = $base_dir . '/' . $data['file'];
             if ( ! file_exists( $thumb_file ) ) continue;
             $r = henkan_convert_file( $thumb_file, $attachment_id, $size_name );
-            if ( ! empty( $r['success'] ) && empty( $settings['keep_original'] ) ) {
+            // The original of a size stays if its converted file could not be checked
+            if ( ! empty( $r['success'] ) && empty( $settings['keep_original'] ) && ! file_exists( $thumb_file ) ) {
                 $primary = henkan_get_primary_format( $r['generated'] );
                 if ( $primary !== '' ) {
                     $metadata['sizes'][ $size_name ]['file']      = pathinfo( $data['file'], PATHINFO_FILENAME ) . '.' . $primary;
@@ -725,6 +726,7 @@ function henkan_convert_file( $path, $id, $size_name, $update_db = true, $qualit
     $generated = [];
     $failed = [];
     $skipped = [];
+    $unchecked = ''; // reason why a converted file could not be checked: the original stays
     $conflict = false; // a converted file with this name belongs to another image
     $new_sizes = []; // byte sizes of files created in this run (for the savings counter)
     $orig_size = file_exists( $path ) ? (int) filesize( $path ) : 0;
@@ -761,10 +763,18 @@ function henkan_convert_file( $path, $id, $size_name, $update_db = true, $qualit
             if ( $adopt || ( empty( $settings['keep_original'] ) && apply_filters( 'henkan_safe_delete', true, (int) $id, $path ) ) ) {
                 $reason = henkan_check_output( $target_path, $actual_source, $existed );
             }
-            // Same picture uploaded twice: with the original deleted, both would share one file
-            if ( $reason === '' && $adopt && empty( $settings['keep_original'] ) ) {
-                $twin = henkan_name_twin( $id );
-                if ( $twin ) $reason = 'used by attachment ' . $twin;
+            // The file may belong to another image, even if both show the same picture: with the original
+            // deleted both would share one file, and it must not be the only copy of the other image
+            if ( $adopt && ( $reason === '' || henkan_is_unchecked( $reason ) ) ) {
+                $twins = henkan_name_twins( $id );
+                if ( $twins && ( $reason !== '' || empty( $settings['keep_original'] ) || henkan_is_only_copy( $target_path, $twins ) ) ) {
+                    $reason = 'used by attachment ' . $twins[0];
+                }
+            }
+            // Not proven to be faulty: use the file, but never delete the original for it
+            if ( henkan_is_unchecked( $reason ) ) {
+                $unchecked = strtoupper( $fmt ) . ' ' . $reason . ', original kept';
+                $reason    = '';
             }
             if ( $reason !== '' ) {
                 if ( $adopt ) {
@@ -808,6 +818,9 @@ function henkan_convert_file( $path, $id, $size_name, $update_db = true, $qualit
         }
     }
 
+    // No deletion without a finished check, for all formats of this file
+    if ( $unchecked !== '' ) $settings['keep_original'] = 1;
+
     // <picture> must not show the converted file of the other image
     if ( $id > 0 && $size_name === 'original' ) {
         if ( $conflict ) update_post_meta( $id, '_henkan_conflict', 1 );
@@ -820,7 +833,7 @@ function henkan_convert_file( $path, $id, $size_name, $update_db = true, $qualit
 
     if ( $id > 0 && $update_db ) {
         if ( $any_success && $size_name === 'original' ) {
-            henkan_set_state( $id, 'ok', '' );
+            henkan_set_state( $id, 'ok', empty( henkan_get_settings()['keep_original'] ) ? $unchecked : '' );
 
             if ( empty( $settings['keep_original'] ) ) {
                 $primary_fmt = henkan_get_primary_format( $generated );
@@ -975,12 +988,20 @@ function henkan_remove_converted_files( $id ) {
 
     $removed = 0;
     $saved   = 0;
+    $modern  = henkan_name_twins( $id, true );
+    $twins   = null;
     foreach ( $stems as $stem => $source ) {
         $sizes = [];
         foreach ( [ 'webp', 'avif', 'jxl' ] as $fmt ) {
             $p = $dir . '/' . $stem . '.' . $fmt;
             if ( ! file_exists( $p ) ) continue;
-            if ( henkan_is_foreign_file( $p, $source, $id ) ) continue; // main file of another image
+            // Belongs to another image with the same name, or cannot be told apart from it. (This image
+            // still has its original, so a file that does not match it is not its own.)
+            if ( $modern && henkan_is_only_copy( $p, $modern ) ) continue;
+            if ( henkan_check_output( $p, $source, true ) !== '' ) {
+                $twins ??= henkan_name_twins( $id );
+                if ( $twins ) continue;
+            }
             $sizes[] = (int) filesize( $p );
             wp_delete_file( $p );
             if ( ! file_exists( $p ) ) $removed++;
@@ -1056,19 +1077,20 @@ add_action( 'delete_attachment', function( $pid ) {
     if ( $meta && is_array( $meta ) ) {
         $file = get_attached_file( $pid );
         if ( $file ) {
-            $base = dirname( $file );
+            $base  = dirname( $file );
+            $own   = henkan_attachment_files( $pid );
+            $twins = null;
             foreach ( $meta as $files ) {
                 if ( is_array( $files ) ) {
                     // basename(): stored names are plain file names; never follow a path from the DB
                     foreach ( [ 'webp', 'avif', 'jxl' ] as $fmt ) {
                         if ( isset( $files[ $fmt ] ) && is_string( $files[ $fmt ] ) && $files[ $fmt ] !== '' ) {
-                            $f    = $base . '/' . basename( $files[ $fmt ] );
-                            $stem = $base . '/' . pathinfo( $f, PATHINFO_FILENAME );
-                            // A file that shows the picture of another image stays
-                            foreach ( [ 'jpg', 'jpeg', 'png', 'gif' ] as $e ) {
-                                $src = henkan_sibling( $stem, $e );
-                                if ( $src !== '' && file_exists( $f ) && henkan_is_foreign_file( $f, $src, $pid ) ) continue 2;
-                            }
+                            $f = $base . '/' . basename( $files[ $fmt ] );
+                            // Main file and sizes are deleted by WordPress
+                            if ( in_array( basename( $f ), $own, true ) || ! file_exists( $f ) ) continue;
+                            // Another image with the same name may still need the file
+                            $twins ??= henkan_name_twins( $pid );
+                            if ( $twins && henkan_is_needed_by( $f, $twins ) ) continue;
                             wp_delete_file( $f );
                         }
                     }

@@ -63,6 +63,14 @@ function henkan_health_test_converters() {
         $result['label']  = sprintf( __( 'Henkan cannot create %s on this server', 'henkan-webp-avif-converter' ), implode( ', ', $missing ) );
         $desc .= '<p>' . esc_html__( 'Install a converter for these formats (e.g. cwebp, avifenc, cjxl or ImageMagick) or disable the formats in the Henkan settings.', 'henkan-webp-avif-converter' ) . '</p>';
     }
+    if ( empty( $s['keep_original'] ) ) {
+        $blind = array_filter( $fmts, static fn( $f ) => ! henkan_can_open( $f ) );
+        if ( $blind ) {
+            $result['status'] = 'recommended';
+            /* translators: %s: List of formats */
+            $desc .= '<p>' . esc_html( sprintf( __( '"Keep Originals" is off, but this server cannot open %s files to check them. The originals of these images are therefore kept. Install GD or Imagick with support for the format, or its decoder (dwebp, avifdec, djxl).', 'henkan-webp-avif-converter' ), implode( ', ', array_map( 'strtoupper', $blind ) ) ) ) . '</p>';
+        }
+    }
     $result['description'] = $desc;
     return $result;
 }

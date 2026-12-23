@@ -72,6 +72,8 @@ function henkan_media_column_html( $id ) {
     if ( ! empty( $data ) ) {
         $html = $ok . '<span style="color:#46b450; font-weight:bold;">OK</span>';
         if ( ! empty( $fmts ) ) $html .= '<br><small>' . esc_html( implode( ' · ', $fmts ) ) . '</small>';
+        // "Keep Originals" is off, but the converted file could not be checked
+        if ( $state === 'ok' && $error !== '' ) $html .= '<br><small title="' . esc_attr( $error ) . '">' . esc_html__( 'Not checked, original kept', 'henkan-webp-avif-converter' ) . '</small>';
     } elseif ( $state === 'skipped' ) {
         $html = '<span class="dashicons dashicons-minus" style="color:#8c8f94;"></span> <span style="color:#50575e; font-weight:bold;" title="' . esc_attr( $error ) . '">' . esc_html__( 'Original kept', 'henkan-webp-avif-converter' ) . '</span>'
               . '<br><small>' . esc_html__( 'Converted file was not smaller', 'henkan-webp-avif-converter' ) . '</small>';
