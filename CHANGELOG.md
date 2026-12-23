@@ -2,6 +2,18 @@
 
 All notable changes to **Henkan - WebP & AVIF Converter** are documented in this file.
 
+## [2.7.1]
+### Fixes
+* **Same file name:** With "Keep Originals" off, a second upload with the same name (e.g. another cover.jpg) got the WebP of the first image, and the new file was deleted. New uploads now get the next free number (cover-1.jpg) if a converted file with that name is in use. The same applies to photo.jpg and photo.png. If a file with the target name already belongs to another image, Henkan keeps the original and shows the reason in the media library. `wp henkan verify --shared` lists files used by more than one attachment.
+* **Colors:** Images with an Adobe RGB, Display P3, CMYK or other non-sRGB profile looked pale or wrong after the conversion, because the profile was dropped. They are now converted to sRGB first (PHP Imagick extension). Without Imagick, an RGB profile stays in the converted file (WebP always, AVIF with avifenc). sRGB images are converted exactly as before.
+* **Deleted images:** Deleting an image in the media library left its converted WebP/AVIF/JXL files on the server. They are now deleted with it.
+
+### New
+* **Safety check before deleting originals:** With "Keep Originals" off, every converted file is opened and compared with its source (size and picture) before the JPEG/PNG is deleted. If something is wrong, the original stays and the image is marked as failed with the reason. Filter: `henkan_safe_delete`.
+* **`wp henkan verify`:** Checks existing converted files for missing, incomplete or unreadable ones. It only reports, nothing is changed. Works in steps (`--limit`, `--after-id`) or for selected images (`--ids`).
+* **Resize uploaded WebP images:** Optional switch below "Max Output Width". New WebP uploads wider than the maximum are scaled down once. With "Keep Originals" the uploaded file stays on the server. Animated images are skipped. Off by default.
+* **Similar images:** Duplicate detection also finds the same picture in another size or compression (visual fingerprint, stored in the existing Henkan table). Strongly changed copies can be missed. Shown in Smart Options and with `wp henkan duplicates --similar`; run `wp henkan duplicates --scan` once for existing images. Henkan only reports, it never deletes.
+
 ## [2.7.0]
 ### New
 * **Quality mode:** Besides the fixed quality (unchanged default), "Target fidelity" lets cwebp find the lowest quality per image that still reaches the chosen fidelity (high ~ quality 90, medium ~ 82, economy ~ 75), within adjustable limits (default 70-90). Simple images get smaller, detailed ones keep their quality. Several passes per image, so slower; applies to WebP made with cwebp, all other converters keep the fixed quality. "Re-convert with quality" in the media library always uses the quality entered there.

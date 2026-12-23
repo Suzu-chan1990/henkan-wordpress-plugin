@@ -283,17 +283,19 @@ function henkan_ajax_revert_batch() {
     wp_send_json_success( $r );
 }
 
-// Smart Options: list groups of identical images (report only, nothing is changed)
+// Smart Options: list groups of identical and similar images (report only, nothing is changed)
 function henkan_ajax_duplicates() {
     if ( ! current_user_can( 'manage_options' ) ) wp_send_json_error( [ 'msg' => 'Unauthorized' ] );
     check_ajax_referer( 'henkan_convert_nonce', 'nonce' );
     $groups = [];
-    foreach ( henkan_find_duplicates( 50 ) as $g ) {
-        $items = [];
-        foreach ( $g['ids'] as $id ) {
-            $items[] = [ 'id' => $id, 'title' => get_the_title( $id ), 'edit' => get_edit_post_link( $id, 'raw' ) ];
+    foreach ( [ 'identical' => henkan_find_duplicates( 50 ), 'similar' => henkan_find_similar( 50 ) ] as $type => $found ) {
+        foreach ( $found as $g ) {
+            $items = [];
+            foreach ( $g['ids'] as $id ) {
+                $items[] = [ 'id' => $id, 'title' => get_the_title( $id ), 'edit' => get_edit_post_link( $id, 'raw' ) ];
+            }
+            $groups[] = [ 'type' => $type, 'count' => $g['count'], 'items' => $items ];
         }
-        $groups[] = [ 'count' => $g['count'], 'items' => $items ];
     }
     wp_send_json_success( [ 'groups' => $groups ] );
 }

@@ -22,6 +22,8 @@ function henkan_detect_client_side_upload( $response, $handler, $request ) {
     ) {
         $GLOBALS['henkan_client_side_upload'] = true;
     }
+    // Sideloaded sub-sizes keep their names (see henkan_unique_filename())
+    $GLOBALS['henkan_sideload_request'] = $request instanceof WP_REST_Request && (bool) preg_match( '#^/wp/v2/media/\d+/sideload/?$#', $request->get_route() );
     return $response;
 }
 
@@ -370,7 +372,9 @@ function henkan_encode( $method, $fmt, $source, $dest, $quality, $src_ext, $sett
             default: // ImageMagick command line
                 $args = [ 'magick', $source ];
                 if ( $src_ext === 'gif' ) $args[] = '-coalesce';
-                if ( $strip ) $args[] = '-strip';
+                // A color profile that is needed (see henkan_convert_file()) survives -strip
+                if ( $strip && empty( $settings['_icc'] ) ) $args[] = '-strip';
+                elseif ( $strip ) $args = array_merge( $args, [ '+profile', '!icc,*' ] );
                 $args = array_merge( $args, [ '-quality', (string) $quality ] );
                 if ( $fmt === 'avif' ) $args = array_merge( $args, [ '-define', 'heic:speed=' . $speed ] );
                 $args[] = $dest;
@@ -409,6 +413,7 @@ function henkan_encode( $method, $fmt, $source, $dest, $quality, $src_ext, $sett
                 return $ok ? '' : 'Imagick write failed';
             }
             if ( $strip ) $im->stripImage();
+            if ( ! empty( $settings['_icc'] ) ) $im->setImageProfile( 'icc', $settings['_icc'] );
             $im->setImageFormat( strtoupper( $fmt ) );
             if ( $fmt === 'webp' && $lossless ) $im->setOption( 'webp:lossless', 'true' );
             if ( $fmt === 'webp' ) {
@@ -483,6 +488,11 @@ function henkan_create_image( $source, $dest, $quality, $src_ext, $settings = nu
         return false;
     }
 
+    // GD drops color profiles; for AVIF use it last if the profile is needed (WebP: added below)
+    if ( ! empty( $settings['_icc'] ) && $target_ext === 'avif' && in_array( 'gd', $chain, true ) ) {
+        $chain = array_merge( array_values( array_diff( $chain, [ 'gd' ] ) ), [ 'gd' ] );
+    }
+
     $errors = henkan_encode_chain( $chain, $target_ext, $source, $dest, $quality, $src_ext, $settings );
 
     // PNG "auto": also encode the other way (lossless vs. lossy) and keep the smaller file
@@ -500,6 +510,8 @@ function henkan_create_image( $source, $dest, $quality, $src_ext, $settings = nu
         }
         if ( file_exists( $alt ) ) wp_delete_file( $alt );
     }
+
+    if ( $errors === [] && ! empty( $settings['_icc'] ) && $target_ext === 'webp' ) henkan_embed_icc( $dest, $settings['_icc'] );
 
     clearstatcache( true, $dest );
     if ( $errors === [] && file_exists( $dest ) && filesize( $dest ) > 0 ) {
@@ -666,10 +678,31 @@ function henkan_convert_file( $path, $id, $size_name, $update_db = true, $qualit
 
     if ( henkan_is_file_excluded( $path ) ) return array_merge( $empty, [ 'failed' => [ 'excluded' ] ] );
 
-    // Smart Option: Max Output Width
     $actual_source = $path;
+    $temp_files    = [];
+
+    // Colors: convert Adobe RGB, Display P3, CMYK ... to sRGB, or keep the RGB profile
+    $icc  = ( $src_ext !== 'gif' && henkan_validate_source( $path ) === '' ) ? henkan_read_icc( $path ) : '';
+    $kind = $icc !== '' ? henkan_icc_kind( $icc ) : 'srgb';
+    if ( $kind !== 'srgb' ) {
+        // "Keep EXIF/XMP" also keeps an RGB profile as it is
+        $converted = ( $kind === 'rgb' && ! empty( $settings['keep_metadata'] ) ) ? '' : henkan_to_srgb( $path );
+        if ( $converted !== '' ) {
+            $actual_source = $converted;
+            $temp_files[]  = $converted;
+        } elseif ( $kind === 'rgb' ) {
+            $settings['_icc'] = $icc;
+        }
+    }
+
+    // Smart Option: Max Output Width
     if ( ! empty( $settings['max_width_enabled'] ) && ! empty( $settings['max_width_px'] ) ) {
-        $actual_source = henkan_maybe_resize_for_conversion( $path, (int) $settings['max_width_px'], $src_ext );
+        $resized = henkan_maybe_resize_for_conversion( $actual_source, (int) $settings['max_width_px'], $actual_source === $path ? $src_ext : 'png' );
+        if ( $resized !== $actual_source ) {
+            $actual_source = $resized;
+            $temp_files[]  = $resized;
+            if ( ! empty( $settings['_icc'] ) ) henkan_embed_icc( $resized, $settings['_icc'] );
+        }
     }
 
     // Smart Option: Quality by Image Size
@@ -692,6 +725,7 @@ function henkan_convert_file( $path, $id, $size_name, $update_db = true, $qualit
     $generated = [];
     $failed = [];
     $skipped = [];
+    $conflict = false; // a converted file with this name belongs to another image
     $new_sizes = []; // byte sizes of files created in this run (for the savings counter)
     $orig_size = file_exists( $path ) ? (int) filesize( $path ) : 0;
 
@@ -717,6 +751,34 @@ function henkan_convert_file( $path, $id, $size_name, $update_db = true, $qualit
         $q = (int) apply_filters( 'henkan_quality', $quality, $fmt, $size_name, (int) $id, $path );
 
         $success = henkan_create_image( $actual_source, $target_path, $q, $src_ext, $settings, $path );
+
+        // photo.jpg and photo.png share photo.webp: an existing file is only used if this image owns
+        // it or if it shows the same picture. And no original is deleted before its copy was checked.
+        if ( $success && $id > 0 ) {
+            $own    = $existed && ( $meta[ $size_name ][ $fmt ] ?? '' ) === basename( $target_path );
+            $adopt  = $existed && ! $own;
+            $reason = '';
+            if ( $adopt || ( empty( $settings['keep_original'] ) && apply_filters( 'henkan_safe_delete', true, (int) $id, $path ) ) ) {
+                $reason = henkan_check_output( $target_path, $actual_source, $existed );
+            }
+            // Same picture uploaded twice: with the original deleted, both would share one file
+            if ( $reason === '' && $adopt && empty( $settings['keep_original'] ) ) {
+                $twin = henkan_name_twin( $id );
+                if ( $twin ) $reason = 'used by attachment ' . $twin;
+            }
+            if ( $reason !== '' ) {
+                if ( $adopt ) {
+                    $conflict = true;
+                    $msg = basename( $target_path ) . ' already exists for another image (' . $reason . '), original kept';
+                } else {
+                    if ( ! $existed ) wp_delete_file( $target_path );
+                    $msg = strtoupper( $fmt ) . ' safety check failed (' . $reason . '), original kept';
+                }
+                $GLOBALS['henkan_last_error'] = $msg;
+                $failed[] = $msg;
+                continue;
+            }
+        }
         if ( $success ) {
             if ( ! isset( $meta[ $size_name ] ) ) $meta[ $size_name ] = [];
             $meta[ $size_name ][ $fmt ] = basename( $target_path );
@@ -744,6 +806,12 @@ function henkan_convert_file( $path, $id, $size_name, $update_db = true, $qualit
             $err_reason = isset( $GLOBALS['henkan_last_error'] ) ? $GLOBALS['henkan_last_error'] : 'error';
             $failed[] = $fmt . ' (' . $err_reason . ')';
         }
+    }
+
+    // <picture> must not show the converted file of the other image
+    if ( $id > 0 && $size_name === 'original' ) {
+        if ( $conflict ) update_post_meta( $id, '_henkan_conflict', 1 );
+        else delete_post_meta( $id, '_henkan_conflict' );
     }
 
     // Savings: original size minus the smallest new file (several formats are alternatives, not additive)
@@ -798,13 +866,11 @@ function henkan_convert_file( $path, $id, $size_name, $update_db = true, $qualit
             }
         }
     }
-    // Remove the temporary resize copy, if one was created
-    if ( $actual_source !== $path && file_exists( $actual_source ) ) {
-        wp_delete_file( $actual_source );
-    }
 
     return [ 'success' => $any_success, 'generated' => $generated, 'failed' => $failed, 'skipped' => $skipped ];
     } finally {
+        // Remove the temporary color / resize copies
+        foreach ( $temp_files ?? [] as $t ) if ( file_exists( $t ) ) wp_delete_file( $t );
         henkan_release_lock( $path, $id, $size_name, $lock_token );
     }
 }
@@ -914,6 +980,7 @@ function henkan_remove_converted_files( $id ) {
         foreach ( [ 'webp', 'avif', 'jxl' ] as $fmt ) {
             $p = $dir . '/' . $stem . '.' . $fmt;
             if ( ! file_exists( $p ) ) continue;
+            if ( henkan_is_foreign_file( $p, $source, $id ) ) continue; // main file of another image
             $sizes[] = (int) filesize( $p );
             wp_delete_file( $p );
             if ( ! file_exists( $p ) ) $removed++;
@@ -942,6 +1009,7 @@ function henkan_revert_attachment( $id ) {
     henkan_update_data( $id, [] );
     henkan_clear_skipped( $id );
     delete_post_meta( $id, '_henkan_state' );
+    delete_post_meta( $id, '_henkan_conflict' );
     delete_post_meta( $id, 'henkan_last_error' );
     henkan_add_savings( -$r['bytes_saved'] );
     henkan_sync_sources( $id ); // removes Henkan's "sources" entries
@@ -982,7 +1050,8 @@ function henkan_revert_batch( $after_id, $limit = 50 ) {
     return $out;
 }
 
-add_action( 'delete_post', function( $pid ) {
+// Before WordPress removes the post meta: afterwards the folder of the image is unknown
+add_action( 'delete_attachment', function( $pid ) {
     $meta = function_exists('henkan_get_data') ? henkan_get_data( $pid ) : false;
     if ( $meta && is_array( $meta ) ) {
         $file = get_attached_file( $pid );
@@ -993,7 +1062,14 @@ add_action( 'delete_post', function( $pid ) {
                     // basename(): stored names are plain file names; never follow a path from the DB
                     foreach ( [ 'webp', 'avif', 'jxl' ] as $fmt ) {
                         if ( isset( $files[ $fmt ] ) && is_string( $files[ $fmt ] ) && $files[ $fmt ] !== '' ) {
-                            wp_delete_file( $base . '/' . basename( $files[ $fmt ] ) );
+                            $f    = $base . '/' . basename( $files[ $fmt ] );
+                            $stem = $base . '/' . pathinfo( $f, PATHINFO_FILENAME );
+                            // A file that shows the picture of another image stays
+                            foreach ( [ 'jpg', 'jpeg', 'png', 'gif' ] as $e ) {
+                                $src = henkan_sibling( $stem, $e );
+                                if ( $src !== '' && file_exists( $f ) && henkan_is_foreign_file( $f, $src, $pid ) ) continue 2;
+                            }
+                            wp_delete_file( $f );
                         }
                     }
                 }

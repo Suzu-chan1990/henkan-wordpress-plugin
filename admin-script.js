@@ -261,7 +261,7 @@ jQuery(document).ready(function($) {
             if (!res.success) { out.text((res.data && res.data.msg) || henkan_ajax.i18n.server_error); return; }
             if (!res.data.groups.length) { out.text(henkan_ajax.i18n.no_duplicates); return; }
             res.data.groups.forEach(function(g) {
-                out.append($('<p>').text(henkan_ajax.i18n.dupe_group.replace('%s', g.count)));
+                out.append($('<p>').text((g.type === 'similar' ? henkan_ajax.i18n.similar_group : henkan_ajax.i18n.dupe_group).replace('%s', g.count)));
                 const ul = $('<ul class="hk-dupe-list">');
                 g.items.forEach(function(it) {
                     const li = $('<li>');

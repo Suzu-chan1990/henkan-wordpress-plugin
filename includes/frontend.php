@@ -95,6 +95,9 @@ function henkan_build_picture($img, $id = 0) {
     if (!$id) $id = attachment_url_to_postid(preg_replace('/-\d+x\d+(\.[a-z]+)$/i', '$1', $src));
     if (!$id) return $img;
 
+    // The converted file with this name belongs to another image (photo.jpg / photo.png)
+    if (get_post_meta($id, '_henkan_conflict', true)) return $img;
+
     // Candidates: the responsive srcset of the <img> (url + descriptor), or just its src
     $candidates = [];
     $srcset = henkan_img_attr($img, 'srcset');

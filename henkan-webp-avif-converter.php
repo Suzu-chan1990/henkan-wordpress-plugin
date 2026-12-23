@@ -1,8 +1,9 @@
 <?php
 /**
  * Plugin Name: Henkan - WebP & AVIF Converter
+ * Plugin URI: https://anime-mitsuketa.tokyo/
  * Description: Professional Image Optimization: Smart-Scan, WP-CLI, Lazy-Loading and Cache Clearing.
- * Version: 2.7.0
+ * Version: 2.7.1
  * Author: Saguya
  * Text Domain: henkan-webp-avif-converter
  * Domain Path: /languages
@@ -16,7 +17,7 @@ defined( 'ABSPATH' ) || exit;
 
 define( 'HENKAN_PATH', plugin_dir_path( __FILE__ ) );
 define( 'HENKAN_URL', plugin_dir_url( __FILE__ ) );
-define( 'HENKAN_VERSION', '2.7.0' );
+define( 'HENKAN_VERSION', '2.7.1' );
 
 // ABSOLUTELY NO FORMAT IS ACTIVE BY DEFAULT
 function henkan_default_settings() {
@@ -65,6 +66,8 @@ function henkan_default_settings() {
         'convert_gif'              => 0,   // GIF (also animated) -> WebP
         'wp_sizes_format'          => '',  // '' = off, 'webp' / 'avif': WordPress creates its image sizes in this format
         'duplicate_detection'      => 0,   // store a file hash per image to find duplicates
+        // 2.7.1
+        'resize_webp'              => 0,   // also scale uploaded WebP images down to max_width_px
     ];
 }
 
@@ -225,6 +228,7 @@ function henkan_init_plugin() {
     }
 
     require_once HENKAN_PATH . 'includes/offload.php';
+    require_once HENKAN_PATH . 'includes/image.php';
     require_once HENKAN_PATH . 'includes/process.php';
     require_once HENKAN_PATH . 'includes/admin.php';
     require_once HENKAN_PATH . 'includes/health.php';
@@ -282,6 +286,8 @@ function henkan_enqueue_admin( $hook ) {
             'queue_done'      => __( 'Background queue finished.', 'henkan-webp-avif-converter' ),
             'searching'       => __( 'Searching...', 'henkan-webp-avif-converter' ),
             'no_duplicates'   => __( 'No duplicates found (or duplicate detection has no fingerprints yet).', 'henkan-webp-avif-converter' ),
+            /* translators: %s: Number of similar images */
+            'similar_group'   => __( '%s similar images (same picture, other size or compression):', 'henkan-webp-avif-converter' ),
             /* translators: %s: Number of identical images */
             'dupe_group'      => __( '%s identical images:', 'henkan-webp-avif-converter' ),
             'preset_applied'  => __( 'Preset filled in – save to apply.', 'henkan-webp-avif-converter' ),
@@ -380,7 +386,9 @@ function henkan_install_db() {
         $sql = "CREATE TABLE $table (
             attachment_id bigint(20) unsigned NOT NULL,
             data longtext NOT NULL,
-            PRIMARY KEY  (attachment_id)
+            visual_hash bigint(20) unsigned DEFAULT NULL,
+            PRIMARY KEY  (attachment_id),
+            KEY visual_hash (visual_hash)
         ) $charset_collate;";
         
         require_once( ABSPATH . 'wp-admin/includes/upgrade.php' );
@@ -393,6 +401,7 @@ function henkan_install_db() {
         $wpdb->query( $wpdb->prepare( 'DELETE FROM %i WHERE meta_key = %s', $wpdb->postmeta, '_henkan_converted_files' ) );
         
         update_option('henkan_db_version', '2.2');
+        update_option( 'henkan_visual_hash_ready', 1 ); // new tables have the column; older ones: see image.php
     }
 }
 
@@ -549,6 +558,7 @@ function henkan_store_hash( $id, $settings = null ) {
     if ( empty( $settings['duplicate_detection'] ) || (int) $id <= 0 ) return;
     $file = get_attached_file( (int) $id );
     if ( $file && file_exists( $file ) ) update_post_meta( (int) $id, '_henkan_hash', sha1_file( $file ) );
+    if ( $file && file_exists( $file ) ) henkan_store_visual_hash( (int) $id, $file );
 }
 
 /**
@@ -559,7 +569,7 @@ function henkan_store_hash( $id, $settings = null ) {
 function henkan_find_duplicates( $limit = 50 ) {
     global $wpdb;
     // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- on-demand report, grouped in SQL
-    $rows = $wpdb->get_results( $wpdb->prepare( "SELECT meta_value AS h, COUNT(*) AS c, GROUP_CONCAT(post_id ORDER BY post_id) AS ids FROM {$wpdb->postmeta} WHERE meta_key = %s GROUP BY meta_value HAVING c > 1 ORDER BY c DESC LIMIT %d", '_henkan_hash', (int) $limit ) );
+    $rows = $wpdb->get_results( $wpdb->prepare( "SELECT meta_value AS h, COUNT(*) AS c, SUBSTRING_INDEX(GROUP_CONCAT(post_id ORDER BY post_id), ',', 40) AS ids FROM {$wpdb->postmeta} WHERE meta_key = %s GROUP BY meta_value HAVING c > 1 ORDER BY c DESC LIMIT %d", '_henkan_hash', (int) $limit ) );
     $out = [];
     foreach ( (array) $rows as $r ) {
         $out[] = [ 'hash' => (string) $r->h, 'count' => (int) $r->c, 'ids' => array_map( 'intval', explode( ',', (string) $r->ids ) ) ];
@@ -575,7 +585,7 @@ function henkan_update_data( $id, $data ) {
         $wpdb->delete( $table, ['attachment_id' => $id] );
     } else {
         // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- plugin's own table
-        $wpdb->replace( $table, ['attachment_id' => $id, 'data' => maybe_serialize($data)], ['%d', '%s'] );
+        $wpdb->query( $wpdb->prepare( 'INSERT INTO %i (attachment_id, data) VALUES (%d, %s) ON DUPLICATE KEY UPDATE data = VALUES(data)', $table, $id, maybe_serialize( $data ) ) ); // keeps the other columns
     }
 }
 
@@ -664,4 +674,5 @@ register_deactivation_hook( __FILE__, function() {
     wp_clear_scheduled_hook( 'henkan_background_worker_event' );
     wp_clear_scheduled_hook( 'henkan_repair_metadata_event' );
     wp_clear_scheduled_hook( 'henkan_sources_backfill_event' );
+    wp_clear_scheduled_hook( 'henkan_visual_hash_event' );
 } );

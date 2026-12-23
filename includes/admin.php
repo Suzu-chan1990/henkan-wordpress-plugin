@@ -184,6 +184,8 @@ function henkan_sanitize_settings( $input ) {
         'skip_larger', 'png_lossless', 'keep_metadata', 'picture_attachment_images', 'webp_sharp_yuv',
         // 2.7.0
         'png_auto', 'convert_gif', 'duplicate_detection',
+        // 2.7.1
+        'resize_webp',
     ];
     foreach ( $bool_keys as $key ) {
         $clean[ $key ] = ! empty( $input[ $key ] ) ? 1 : 0;
@@ -220,7 +222,7 @@ function henkan_sanitize_settings( $input ) {
     // Preserve Smart Options when saving a tab that does not render them
     $old = henkan_get_settings();
     if ( empty( $input['_smart_tab'] ) ) {
-        foreach ( [ 'smart_quality_enabled', 'smart_quality_thumb', 'integrity_check_enabled', 'max_width_enabled', 'max_width_px', 'duplicate_detection' ] as $k ) {
+        foreach ( [ 'smart_quality_enabled', 'smart_quality_thumb', 'integrity_check_enabled', 'max_width_enabled', 'max_width_px', 'duplicate_detection', 'resize_webp' ] as $k ) {
             $clean[ $k ] = $old[ $k ];
         }
     }
@@ -619,9 +621,16 @@ function henkan_admin_page() {
                                     <input id="henkan-max-width" type="number" name="henkan_settings[max_width_px]" value="<?php echo esc_attr( $s['max_width_px'] ?? 2000 ); ?>" min="100" max="10000" step="100" class="hk-input hk-input-small">
                                 </div>
                                 <p class="hk-mini"><?php esc_html_e( 'Images already narrower than this value are not resized. Aspect ratio is always preserved.', 'henkan-webp-avif-converter' ); ?></p>
+                                <label class="hk-toggle" style="margin-top:12px;">
+                                    <input type="checkbox" name="henkan_settings[resize_webp]" value="1" <?php checked( 1, $s['resize_webp'] ?? 0 ); ?>>
+                                    <span class="hk-slider"></span>
+                                    <span><strong><?php esc_html_e( 'Also resize uploaded WebP images', 'henkan-webp-avif-converter' ); ?></strong></span>
+                                </label>
+                                <p class="hk-mini"><?php esc_html_e( 'Only new WebP uploads wider than the maximum are scaled down once, all others are not touched. With "Keep Originals" the uploaded file stays on the server. Animated WebP images are skipped.', 'henkan-webp-avif-converter' ); ?></p>
                             </div>
                             <?php else : ?>
                             <p class="hk-mini"><?php esc_html_e( 'Enable to set a maximum pixel width for converted output files.', 'henkan-webp-avif-converter' ); ?></p>
+                            <input type="hidden" name="henkan_settings[resize_webp]" value="<?php echo esc_attr( $s['resize_webp'] ?? 0 ); ?>">
                             <?php endif; ?>
                         </div>
 
@@ -669,13 +678,14 @@ wp henkan stats --months=12</pre>
                         <?php // Section 5: duplicate detection ?>
                         <div class="hk-card hk-accent-amber">
                             <h3><?php esc_html_e( 'Duplicate Detection', 'henkan-webp-avif-converter' ); ?> <span class="hk-pill hk-pill-blue"><?php esc_html_e( 'Optional', 'henkan-webp-avif-converter' ); ?></span></h3>
-                            <p class="hk-desc"><?php esc_html_e( 'Stores a fingerprint (SHA-1) of every converted image, so identical images in the media library can be found. Henkan only reports duplicates, it never deletes or merges anything. Images converted before this option was on are added with "wp henkan duplicates --scan".', 'henkan-webp-avif-converter' ); ?></p>
+                            <p class="hk-desc"><?php esc_html_e( 'Stores fingerprints of every converted image, so identical images and similar ones (the same picture in another size or compression) can be found. Similar images are matched by their look, so check them before you delete anything. Henkan only reports duplicates, it never deletes or merges anything. Images converted before this option was on are added with "wp henkan duplicates --scan".', 'henkan-webp-avif-converter' ); ?></p>
                             <label class="hk-toggle"><input type="checkbox" name="henkan_settings[duplicate_detection]" value="1" <?php checked( 1, $s['duplicate_detection'] ); ?>><span class="hk-slider"></span><span><?php esc_html_e( 'Enable duplicate detection', 'henkan-webp-avif-converter' ); ?></span></label>
                             <p><button type="button" id="henkan_find_duplicates" class="button button-secondary"><?php esc_html_e( 'Search duplicates', 'henkan-webp-avif-converter' ); ?></button></p>
                             <div id="henkan_duplicates_result" class="hk-mini" aria-live="polite"></div>
                             <pre class="hk-console hk-cmd"><span class="hk-comment"># <?php esc_html_e( 'Via WP-CLI:', 'henkan-webp-avif-converter' ); ?></span>
 wp henkan duplicates --scan
-wp henkan duplicates</pre>
+wp henkan duplicates
+wp henkan duplicates --similar</pre>
                         </div>
 
                         <div class="hk-actions"><?php submit_button( __( 'Save Smart Options', 'henkan-webp-avif-converter' ), 'primary', 'submit', false ); ?></div>
@@ -763,6 +773,11 @@ wp henkan stats --recalculate
 <span class="hk-comment"># <?php esc_html_e( 'Duplicates (needs "Duplicate Detection"):', 'henkan-webp-avif-converter' ); ?></span>
 wp henkan duplicates --scan
 wp henkan duplicates
+wp henkan duplicates --similar
+
+<span class="hk-comment"># <?php esc_html_e( 'Check converted files (report only):', 'henkan-webp-avif-converter' ); ?></span>
+wp henkan verify
+wp henkan verify --limit=-1
 
 <span class="hk-comment"># <?php esc_html_e( 'Repair thumbnails (older bulk conversions with "Keep original" off):', 'henkan-webp-avif-converter' ); ?></span>
 wp henkan repair</pre>

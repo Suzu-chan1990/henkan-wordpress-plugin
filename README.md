@@ -3,7 +3,7 @@ Contributors: Saguya
 Tags: webp, avif, image optimization, pagespeed, converter
 Requires at least: 7.2
 Tested up to: 7.3
-Stable tag: 2.7.0
+Stable tag: 2.7.1
 Requires PHP: 8.4
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
@@ -29,12 +29,14 @@ Most image optimizers rely on slow PHP processing or expensive cloud APIs with m
 * **Size Check:** Converted files that are not smaller than the original are dropped automatically.
 * **Quality Control:** Fixed quality or a target fidelity per image (WebP), presets for anime/graphics and photos, PNG auto (lossy or lossless, whichever is smaller).
 * **GIF to WebP:** Animated GIFs become animated WebP (optional).
+* **Safe Delete:** If you do not keep originals, every converted file is checked before its original is deleted.
+* **True Colors:** Adobe RGB, Display P3 and CMYK images are converted to sRGB instead of losing their profile.
 * **Undo:** Revert single images, a selection or everything – originals are never touched.
 * **Site Health:** Shows which converter works for each format and whether browsers really receive the optimized images.
 * **Cache Auto-Clear:** Works with WP Rocket, W3 Total Cache, WP Super Cache, Autoptimize, LiteSpeed Cache, Kyasshu, WP Fastest Cache, Cache Enabler, Breeze, SiteGround Speed Optimizer, Hummingbird, Comet Cache, Swift Performance, WP-Optimize, Nginx Helper and WP Engine. Conversions automatically trigger a cache purge.
 * **Frontend Delivery:** Automatically serves the optimized images to compatible browsers using modern HTML `<picture>` tags (post content and featured images) or Nginx/Apache rewrites.
 * **Media Offloading:** Works with Advanced Media Offloader (Amazon S3, Cloudflare R2, Backblaze B2, Wasabi, MinIO …): the WebP/AVIF files are offloaded with the image and delivered from the bucket with `<picture>`.
-* **WP-CLI Power:** Built-in commands (`wp henkan convert`, `revert`, `stats`, `duplicates`, `repair`) for sysadmins to process massive libraries directly from the terminal without PHP timeouts, with up to 8 parallel workers.
+* **WP-CLI Power:** Built-in commands (`wp henkan convert`, `revert`, `stats`, `duplicates`, `verify`, `repair`) for sysadmins to process massive libraries directly from the terminal without PHP timeouts, with up to 8 parallel workers.
 * **Global Ready:** 100% translation-ready. Shipped with English, German (`de_DE`), and Japanese (`ja`) out of the box.
 
 ### 🛠️ System Requirements
@@ -72,6 +74,7 @@ For large media libraries, using the terminal is highly recommended.
 * Only some images or one format: `wp henkan convert --ids=12,34 --format=avif`
 * Undo: `wp henkan revert --ids=12,34` or `wp henkan revert --all --yes`
 * Statistics: `wp henkan stats`
+* Check converted files (report only): `wp henkan verify`
 
 = Can I undo the conversion? =
 Yes, as long as the original JPEG/PNG exists: use "Revert" in the media library (list view), the bulk action, "Revert all conversions" in the Advanced tab or `wp henkan revert`. If "Keep Originals" was off, the converted file is the only copy of the image and is never deleted.
@@ -84,7 +87,7 @@ Yes, with Advanced Media Offloader. Henkan lists its WebP/AVIF files in the imag
 
 = Which hooks are available for developers? =
 Actions: `henkan_converted` ($id, $size_name, $file, $format, $source), `henkan_attachment_converted` ($id, $result), `henkan_reverted` ($id, $removed_files), `henkan_cache_cleared`.
-Filters: `henkan_quality` ($quality, $format, $size_name, $id, $source), `henkan_encoder_args` ($args, $method, $format, $source, $dest, $quality), `henkan_settings`, `henkan_picture_enabled`, `henkan_max_pixels`, `henkan_allow_custom_root`, `henkan_offloader_active`, `henkan_is_offloaded` ($offloaded, $id), `henkan_write_sources`.
+Filters: `henkan_quality` ($quality, $format, $size_name, $id, $source), `henkan_encoder_args` ($args, $method, $format, $source, $dest, $quality), `henkan_settings`, `henkan_safe_delete` ($check, $id, $source), `henkan_picture_enabled`, `henkan_max_pixels`, `henkan_allow_custom_root`, `henkan_offloader_active`, `henkan_is_offloaded` ($offloaded, $id), `henkan_write_sources`.
 
 == Screenshots ==
 
@@ -93,6 +96,18 @@ Filters: `henkan_quality` ($quality, $format, $size_name, $id, $source), `henkan
 3. Seamless integration into the WordPress Media Library.
 
 == Changelog ==
+
+= 2.7.1 =
+### Fixes
+* **Same file name:** With "Keep Originals" off, a second upload with the same name (e.g. another cover.jpg) got the WebP of the first image, and the new file was deleted. New uploads now get the next free number (cover-1.jpg) if a converted file with that name is in use. The same applies to photo.jpg and photo.png. If a file with the target name already belongs to another image, Henkan keeps the original and shows the reason in the media library. `wp henkan verify --shared` lists files used by more than one attachment.
+* **Colors:** Images with an Adobe RGB, Display P3, CMYK or other non-sRGB profile looked pale or wrong after the conversion, because the profile was dropped. They are now converted to sRGB first (PHP Imagick extension). Without Imagick, an RGB profile stays in the converted file (WebP always, AVIF with avifenc). sRGB images are converted exactly as before.
+* **Deleted images:** Deleting an image in the media library left its converted WebP/AVIF/JXL files on the server. They are now deleted with it.
+
+### New
+* **Safety check before deleting originals:** With "Keep Originals" off, every converted file is opened and compared with its source (size and picture) before the JPEG/PNG is deleted. If something is wrong, the original stays and the image is marked as failed with the reason. Filter: `henkan_safe_delete`.
+* **`wp henkan verify`:** Checks existing converted files for missing, incomplete or unreadable ones. It only reports, nothing is changed. Works in steps (`--limit`, `--after-id`) or for selected images (`--ids`).
+* **Resize uploaded WebP images:** Optional switch below "Max Output Width". New WebP uploads wider than the maximum are scaled down once. With "Keep Originals" the uploaded file stays on the server. Animated images are skipped. Off by default.
+* **Similar images:** Duplicate detection also finds the same picture in another size or compression (visual fingerprint, stored in the existing Henkan table). Strongly changed copies can be missed. Shown in Smart Options and with `wp henkan duplicates --similar`; run `wp henkan duplicates --scan` once for existing images. Henkan only reports, it never deletes.
 
 = 2.7.0 =
 * **Quality mode:** Besides the fixed quality (unchanged default), "Target fidelity" lets cwebp find the lowest quality per image that still reaches the chosen fidelity (high ~ quality 90, medium ~ 82, economy ~ 75), within adjustable limits (default 70-90). Simple images get smaller, detailed ones keep their quality. Several passes per image, so slower; applies to WebP made with cwebp, all other converters keep the fixed quality. "Re-convert with quality" in the media library always uses the quality entered there.

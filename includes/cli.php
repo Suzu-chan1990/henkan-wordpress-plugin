@@ -239,7 +239,7 @@ class Henkan_CLI {
     }
 
     /**
-     * Lists identical images in the media library (report only, nothing is changed).
+     * Lists identical or similar images in the media library (report only, nothing is changed).
      *
      * Needs "Duplicate Detection" in the Smart Options.
      *
@@ -247,6 +247,9 @@ class Henkan_CLI {
      *
      * [--scan]
      * : First compute missing fingerprints for all images of the media library.
+     *
+     * [--similar]
+     * : List similar images (same picture in another size or compression) instead of identical ones.
      *
      * [--limit=<number>]
      * : Max. number of groups (default 50).
@@ -256,6 +259,7 @@ class Henkan_CLI {
      *
      * ## EXAMPLES
      *     wp henkan duplicates --scan
+     *     wp henkan duplicates --similar
      *     wp henkan duplicates --format=csv
      */
     public function duplicates($args, $assoc_args) {
@@ -273,6 +277,21 @@ class Henkan_CLI {
                 foreach ($ids as $id) { $last = (int) $id; henkan_store_hash($last, $settings); $done++; }
                 if ($done && $done % 5000 === 0) WP_CLI::line( (string) $done );
             } while (count($ids) === 500);
+            // Visual fingerprints of images whose SHA-1 was stored before 2.7.1
+            if (henkan_install_visual_hash()) {
+                $last = 0; $seen = 0;
+                do {
+                    // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- plugin's own table, keyset paging (CLI)
+                    $ids = $wpdb->get_col($wpdb->prepare('SELECT attachment_id FROM %i WHERE attachment_id > %d AND visual_hash IS NULL ORDER BY attachment_id ASC LIMIT 500', $wpdb->prefix . 'henkan_data', $last));
+                    foreach ($ids as $id) {
+                        $last = (int) $id; $seen++;
+                        $file = get_attached_file($last);
+                        if ($file && file_exists($file)) henkan_store_visual_hash($last, $file);
+                        if ($seen % 5000 === 0) WP_CLI::line( (string) $seen );
+                    }
+                    wp_cache_flush_runtime();
+                } while (count($ids) === 500);
+            }
             /* translators: %d: Number of images */
             WP_CLI::line( sprintf( __( '%d fingerprints added.', 'henkan-webp-avif-converter' ), $done ) );
         }
@@ -280,11 +299,109 @@ class Henkan_CLI {
         $limit  = max(1, (int) \WP_CLI\Utils\get_flag_value($assoc_args, 'limit', 50));
         $format = (string) \WP_CLI\Utils\get_flag_value($assoc_args, 'format', 'table');
         $rows = [];
-        foreach (henkan_find_duplicates($limit) as $g) {
+        $similar = (bool) \WP_CLI\Utils\get_flag_value($assoc_args, 'similar', false);
+        foreach ($similar ? henkan_find_similar($limit) : henkan_find_duplicates($limit) as $g) {
             $rows[] = ['count' => $g['count'], 'ids' => implode(',', $g['ids']), 'hash' => substr($g['hash'], 0, 12)];
         }
         if (!$rows) { WP_CLI::success( __( 'No duplicates found.', 'henkan-webp-avif-converter' ) ); return; }
         \WP_CLI\Utils\format_items(in_array($format, ['table', 'csv', 'json'], true) ? $format : 'table', $rows, ['count', 'ids', 'hash']);
+    }
+
+    /**
+     * Checks the converted files on disk (report only, nothing is changed or deleted).
+     *
+     * Finds missing, incomplete and unreadable WebP/AVIF/JXL files. Where the original JPEG/PNG
+     * still exists, the pictures are compared as well.
+     *
+     * ## OPTIONS
+     *
+     * [--limit=<number>]
+     * : Max. number of images (default 1000, -1 = all).
+     *
+     * [--after-id=<id>]
+     * : Start after this attachment ID.
+     *
+     * [--ids=<ids>]
+     * : Comma-separated attachment IDs; ignores --limit and --after-id.
+     *
+     * [--shared]
+     * : Instead, list converted files that are the main file of more than one attachment. This is
+     *   the trace of uploads with the same name before Henkan 2.7.1. Translation plugins share
+     *   files on purpose.
+     *
+     * [--format=<format>]
+     * : table, csv or json (default table).
+     *
+     * ## EXAMPLES
+     *     wp henkan verify
+     *     wp henkan verify --limit=-1 --format=csv > report.csv
+     *     wp henkan verify --shared
+     */
+    public function verify($args, $assoc_args) {
+        global $wpdb;
+        $format = (string) \WP_CLI\Utils\get_flag_value($assoc_args, 'format', 'table');
+        if (!in_array($format, ['table', 'csv', 'json'], true)) $format = 'table';
+        $rows = [];
+
+        if (\WP_CLI\Utils\get_flag_value($assoc_args, 'shared', false)) {
+            // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- on-demand report (CLI)
+            $found = $wpdb->get_results("SELECT meta_value AS f, COUNT(*) AS c, SUBSTRING_INDEX(GROUP_CONCAT(post_id ORDER BY post_id), ',', 40) AS ids FROM {$wpdb->postmeta} WHERE meta_key = '_wp_attached_file' AND (meta_value LIKE '%.webp' OR meta_value LIKE '%.avif' OR meta_value LIKE '%.jxl') GROUP BY BINARY meta_value, meta_value HAVING c > 1 ORDER BY c DESC");
+            foreach ((array) $found as $r) $rows[] = ['count' => (int) $r->c, 'ids' => $r->ids, 'file' => $r->f];
+            if (!$rows) { WP_CLI::success( __( 'No shared files found.', 'henkan-webp-avif-converter' ) ); return; }
+            \WP_CLI\Utils\format_items($format, $rows, ['count', 'ids', 'file']);
+            if ($format === 'table') WP_CLI::warning( __( 'Do not delete one of these attachments: WordPress then deletes the file for all of them. Upload the missing image again under another name instead.', 'henkan-webp-avif-converter' ) );
+            return;
+        }
+
+        $ids   = $this->parse_ids($assoc_args);
+        $limit = (int) \WP_CLI\Utils\get_flag_value($assoc_args, 'limit', 1000);
+        $last  = max(0, (int) \WP_CLI\Utils\get_flag_value($assoc_args, 'after-id', 0));
+        $images = 0; $files = 0; $more = false;
+        do {
+            $batch = $ids !== null ? $ids : [];
+            if ($ids === null) {
+                $size = $limit < 0 ? 500 : min(500, $limit - $images);
+                if ($size <= 0) { $more = true; break; }
+                // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- keyset paging over image attachments (CLI)
+                $batch = $wpdb->get_col($wpdb->prepare("SELECT ID FROM {$wpdb->posts} WHERE ID > %d AND post_type = 'attachment' AND post_mime_type LIKE %s ORDER BY ID ASC LIMIT %d", $last, 'image/%', $size));
+            }
+            foreach ($batch as $id) {
+                $last = (int) $id; $images++;
+                if (henkan_is_offloaded($last)) continue;
+                $main = get_attached_file($last);
+                if (!$main) continue;
+                $dir   = dirname($main);
+                $names = [basename($main)];
+                $meta  = wp_get_attachment_metadata($last);
+                foreach (is_array($meta) && !empty($meta['sizes']) ? (array) $meta['sizes'] : [] as $d) if (!empty($d['file'])) $names[] = basename($d['file']);
+                foreach ((array) henkan_get_data($last) as $list) {
+                    foreach (is_array($list) ? $list : [] as $n) if (is_string($n) && $n !== '') $names[] = basename($n);
+                }
+                foreach (array_unique($names) as $name) {
+                    if (!preg_match('/\.(webp|avif|jxl)$/i', $name)) continue;
+                    $files++;
+                    $source = '';
+                    foreach ($names as $n) {
+                        if (preg_match('/\.(jpe?g|png|gif)$/i', $n) && pathinfo($n, PATHINFO_FILENAME) === pathinfo($name, PATHINFO_FILENAME)) $source = $dir . '/' . $n;
+                    }
+                    // CMYK originals cannot be compared directly, their converted copy is sRGB
+                    if ($source !== '' && file_exists($source) && henkan_icc_kind(henkan_read_icc($source)) !== 'srgb') $source = '';
+                    $reason = henkan_check_output($dir . '/' . $name, $source, true);
+                    if ($reason !== '') $rows[] = ['id' => $last, 'file' => $name, 'problem' => $reason];
+                }
+            }
+            wp_cache_flush_runtime();
+        } while ($ids === null && count($batch) === $size);
+
+        if ($rows) \WP_CLI\Utils\format_items($format, $rows, ['id', 'file', 'problem']);
+        if ($format !== 'table') return; // keep csv/json output clean
+        if ($more) {
+            /* translators: %d: Attachment ID */
+            WP_CLI::line( sprintf( __( 'Continue with: --after-id=%d', 'henkan-webp-avif-converter' ), $last ) );
+        }
+        /* translators: 1: Number of files, 2: Number of images, 3: Number of problems */
+        $summary = sprintf( __( 'Checked %1$d converted files of %2$d images, problems: %3$d.', 'henkan-webp-avif-converter' ), $files, $images, count($rows) );
+        $rows ? WP_CLI::warning($summary) : WP_CLI::success($summary);
     }
 
     /**
